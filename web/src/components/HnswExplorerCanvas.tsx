@@ -1,0 +1,939 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
+import {
+  STEP_KIND_META,
+  type AlgorithmId,
+  type Dataset3D,
+  type GraphTopology,
+  type SearchTrace,
+} from '../types/contracts';
+import { CLUSTER_CATALOG } from '../engine/fallbackData';
+import {
+  createSpring1D,
+  createSpring3D,
+  prefersReducedMotion,
+  setSpring3DTarget,
+  snapSpring3D,
+  stepSpring1D,
+  stepSpring3D,
+} from '../utils/physics';
+import { RotateCcw, Layers } from 'lucide-react';
+
+interface HnswExplorerCanvasProps {
+  dataset: Dataset3D;
+  topology: GraphTopology;
+  trace: SearchTrace;
+  algorithm: AlgorithmId;
+  queryId: number;
+  currentStep: number;
+  visibleLayers: boolean[];
+  onSelectNode: (nodeId: number) => void;
+  focusNodeTrigger?: { id: number; seq: number } | null;
+}
+
+interface InstanceRef {
+  nodeId: number;
+  layer: number;
+}
+
+interface HoveredNodeInfo {
+  nodeId: number;
+  label: string;
+  clusterName: string;
+  maxLayer: number;
+  x: number;
+  y: number;
+}
+
+interface DatasetScale {
+  xzScale: number;
+  yReliefScale: number;
+}
+
+const LAYER_SPACING = 2.15;
+const CLUSTER_PALETTE = [
+  '#38BDF8',
+  '#22D3EE',
+  '#34D399',
+  '#818CF8',
+  '#A78BFA',
+  '#F472B6',
+  '#2DD4BF',
+  '#F59E0B',
+  '#FB923C',
+  '#4ADE80',
+  '#E879F9',
+  '#60A5FA',
+];
+
+export function computeDatasetScale(dataset: Dataset3D): DatasetScale {
+  let maxXZ = 1;
+  let maxY = 1;
+  for (const [x, y, z] of dataset.coords3d) {
+    maxXZ = Math.max(maxXZ, Math.abs(x), Math.abs(z));
+    maxY = Math.max(maxY, Math.abs(y));
+  }
+  // Map dataset coordinates snugly inside [-5.5, +5.5] on XZ and [-0.35, +0.35] intra-layer Y
+  return {
+    xzScale: 5.5 / maxXZ,
+    yReliefScale: 0.35 / maxY,
+  };
+}
+
+export function getLayerY(layer: number, maxLayer: number): number {
+  const effectiveMax = Math.max(1, maxLayer);
+  return (layer - effectiveMax * 0.42) * LAYER_SPACING;
+}
+
+export function getNodePosition(
+  dataset: Dataset3D,
+  topology: GraphTopology,
+  scale: DatasetScale,
+  nodeId: number,
+  layer: number
+): THREE.Vector3 {
+  const c = dataset.coords3d[nodeId] ?? [0, 0, 0];
+  const baseY = getLayerY(layer, topology.max_layer);
+  return new THREE.Vector3(
+    c[0] * scale.xzScale,
+    baseY + c[1] * scale.yReliefScale,
+    c[2] * scale.xzScale
+  );
+}
+
+function getClusterColorHex(clusterId: number): number {
+  const hexStr = CLUSTER_PALETTE[Math.abs(clusterId) % CLUSTER_PALETTE.length] ?? '#38BDF8';
+  return new THREE.Color(hexStr).getHex();
+}
+
+function getClusterDisplayName(dataset: Dataset3D, clusterId: number): string {
+  if (dataset.name.includes('fallback')) {
+    return CLUSTER_CATALOG[clusterId % CLUSTER_CATALOG.length]?.name ?? `Cluster ${clusterId + 1}`;
+  }
+  return `Semantic Cluster #${clusterId + 1}`;
+}
+
+export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
+  dataset,
+  topology,
+  trace,
+  algorithm,
+  queryId,
+  currentStep,
+  visibleLayers,
+  onSelectNode,
+  focusNodeTrigger,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [webglSupported, setWebglSupported] = useState(true);
+  const [hoveredInfo, setHoveredInfo] = useState<HoveredNodeInfo | null>(null);
+
+  const scale = useMemo(() => computeDatasetScale(dataset), [dataset]);
+
+  // Adaptive GPU point budget based on hardware capability
+  const maxRenderedNodes = useMemo(() => {
+    const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
+    if (cores <= 2) return 650;
+    if (cores <= 4) return 1400;
+    return 3000;
+  }, []);
+
+  const renderNodeIds = useMemo(() => {
+    if (dataset.count <= maxRenderedNodes) {
+      return Array.from({ length: dataset.count }, (_, i) => i);
+    }
+    const stride = dataset.count / maxRenderedNodes;
+    const ids = new Set<number>();
+    for (let i = 0; i < maxRenderedNodes; i++) {
+      ids.add(Math.min(dataset.count - 1, Math.floor(i * stride)));
+    }
+    ids.add(queryId);
+    ids.add(trace.entry_node);
+    for (const s of trace.steps) {
+      ids.add(s.to_node);
+      if (s.from_node !== null) ids.add(s.from_node);
+    }
+    for (const r of trace.results) ids.add(r.id);
+    return Array.from(ids);
+  }, [dataset.count, maxRenderedNodes, queryId, trace]);
+
+  const stateRef = useRef({
+    dataset,
+    topology,
+    scale,
+    trace,
+    algorithm,
+    queryId,
+    currentStep,
+    visibleLayers,
+    onSelectNode,
+  });
+  stateRef.current = {
+    dataset,
+    topology,
+    scale,
+    trace,
+    algorithm,
+    queryId,
+    currentStep,
+    visibleLayers,
+    onSelectNode,
+  };
+
+  const cameraControlRef = useRef<{
+    reset: () => void;
+    focusNode: (nodeId: number, layer: number) => void;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!focusNodeTrigger) return;
+    cameraControlRef.current?.focusNode(focusNodeTrigger.id, 0);
+  }, [focusNodeTrigger]);
+
+  const sceneObjectsRef = useRef<{
+    scene: THREE.Scene;
+    instancedMesh: THREE.InstancedMesh | null;
+    instanceRefs: InstanceRef[];
+    traversalGroup: THREE.Group;
+    queryBeacon: THREE.Mesh;
+    activePulse: THREE.Mesh;
+    pulseRing: THREE.Mesh;
+    pulseTarget: THREE.Vector3;
+    pulsePosSpring: ReturnType<typeof createSpring3D>;
+    lastStepForPulse: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        powerPreference: 'high-performance',
+        alpha: false,
+      });
+    } catch {
+      setWebglSupported(false);
+      return;
+    }
+
+    const gl = renderer.getContext();
+    if (!gl) {
+      renderer.dispose();
+      setWebglSupported(false);
+      return;
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    renderer.setPixelRatio(dpr);
+    renderer.setClearColor(0x090b10, 1);
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.domElement.style.display = 'block';
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    renderer.domElement.style.touchAction = 'none';
+    container.innerHTML = '';
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x090b10, 0.02);
+
+    const camera = new THREE.PerspectiveCamera(
+      46,
+      Math.max(1, container.clientWidth) / Math.max(1, container.clientHeight),
+      0.1,
+      160
+    );
+
+    const ambient = new THREE.AmbientLight(0xdbeafe, 0.92);
+    scene.add(ambient);
+    const keyLight = new THREE.DirectionalLight(0x38bdf8, 1.3);
+    keyLight.position.set(10, 16, 12);
+    scene.add(keyLight);
+    const rimLight = new THREE.DirectionalLight(0xa78bfa, 0.7);
+    rimLight.position.set(-12, -8, -10);
+    scene.add(rimLight);
+
+    const traversalGroup = new THREE.Group();
+    scene.add(traversalGroup);
+
+    const queryBeacon = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.24, 0),
+      new THREE.MeshBasicMaterial({ color: 0xf8fafc })
+    );
+    scene.add(queryBeacon);
+
+    const activePulse = new THREE.Mesh(
+      new THREE.SphereGeometry(0.19, 16, 16),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+    );
+    scene.add(activePulse);
+
+    const pulseRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.26, 0.34, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+      })
+    );
+    scene.add(pulseRing);
+
+    sceneObjectsRef.current = {
+      scene,
+      instancedMesh: null,
+      instanceRefs: [],
+      traversalGroup,
+      queryBeacon,
+      activePulse,
+      pulseRing,
+      pulseTarget: new THREE.Vector3(0, 0, 0),
+      pulsePosSpring: createSpring3D(0, 0, 0),
+      lastStepForPulse: -1,
+    };
+
+    const defaultTheta = 0.62;
+    const defaultPhi = 1.06;
+    const defaultRadius = 15.8;
+
+    const thetaSpring = createSpring1D(defaultTheta);
+    const phiSpring = createSpring1D(defaultPhi);
+    const radiusSpring = createSpring1D(defaultRadius);
+    const targetSpring = createSpring3D(0, 0.3, 0);
+    const parallaxX = createSpring1D(0);
+    const parallaxY = createSpring1D(0);
+
+    let orbitVelTheta = 0;
+    let orbitVelPhi = 0;
+    let isDragging = false;
+    let pointerDownPos = { x: 0, y: 0 };
+    let lastPointerPos = { x: 0, y: 0 };
+    let pinchStartDist: number | null = null;
+    let pinchStartRadius = defaultRadius;
+    const activePointers = new Map<number, { x: number; y: number }>();
+
+    cameraControlRef.current = {
+      reset: () => {
+        thetaSpring.target = defaultTheta;
+        phiSpring.target = defaultPhi;
+        radiusSpring.target = defaultRadius;
+        setSpring3DTarget(targetSpring, 0, 0.3, 0);
+        orbitVelTheta = 0;
+        orbitVelPhi = 0;
+      },
+      focusNode: (nodeId: number, layer: number) => {
+        const { dataset: ds, topology: topo, scale: sc } = stateRef.current;
+        const pos = getNodePosition(ds, topo, sc, nodeId, layer);
+        setSpring3DTarget(targetSpring, pos.x * 0.45, pos.y * 0.55, pos.z * 0.45);
+        radiusSpring.target = Math.max(8.5, Math.min(radiusSpring.target, 12.2));
+      },
+    };
+
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+
+    const hitTestNode = (clientX: number, clientY: number): InstanceRef | null => {
+      const objs = sceneObjectsRef.current;
+      if (!objs || !objs.instancedMesh) return null;
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointerNdc, camera);
+      const hits = raycaster.intersectObject(objs.instancedMesh, false);
+      if (hits.length > 0 && hits[0].instanceId !== undefined) {
+        return objs.instanceRefs[hits[0].instanceId] ?? null;
+      }
+      return null;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointers.size === 1) {
+        isDragging = true;
+        pointerDownPos = { x: e.clientX, y: e.clientY };
+        lastPointerPos = { x: e.clientX, y: e.clientY };
+        orbitVelTheta = 0;
+        orbitVelPhi = 0;
+      } else if (activePointers.size === 2) {
+        isDragging = false;
+        const pts = Array.from(activePointers.values());
+        pinchStartDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        pinchStartRadius = radiusSpring.target;
+      }
+      renderer.domElement.setPointerCapture?.(e.pointerId);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (activePointers.has(e.pointerId)) {
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+
+      if (activePointers.size === 2 && pinchStartDist !== null) {
+        const pts = Array.from(activePointers.values());
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (dist > 10) {
+          const scaleFactor = pinchStartDist / dist;
+          radiusSpring.target = Math.max(5.5, Math.min(30, pinchStartRadius * scaleFactor));
+        }
+        return;
+      }
+
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (isDragging) {
+        const dx = e.clientX - lastPointerPos.x;
+        const dy = e.clientY - lastPointerPos.y;
+        lastPointerPos = { x: e.clientX, y: e.clientY };
+
+        const dTheta = -dx * 0.0065;
+        const dPhi = -dy * 0.0055;
+        thetaSpring.target += dTheta;
+        phiSpring.target = Math.max(0.24, Math.min(Math.PI - 0.28, phiSpring.target + dPhi));
+        orbitVelTheta = dTheta * 28;
+        orbitVelPhi = dPhi * 28;
+        setHoveredInfo(null);
+      } else if (e.pointerType === 'mouse' && rect.width > 0 && rect.height > 0) {
+        const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+        const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+        parallaxX.target = nx * 0.055;
+        parallaxY.target = ny * 0.04;
+
+        const hit = hitTestNode(e.clientX, e.clientY);
+        if (hit) {
+          const { dataset: ds, topology: topo } = stateRef.current;
+          const clusterId = ds.clusters[hit.nodeId] ?? 0;
+          setHoveredInfo({
+            nodeId: hit.nodeId,
+            label: ds.labels[hit.nodeId] ?? `#${hit.nodeId}`,
+            clusterName: getClusterDisplayName(ds, clusterId),
+            maxLayer: topo.node_max_layer[hit.nodeId] ?? 0,
+            x: e.clientX - rect.left,
+            y: e.clientY - rect.top,
+          });
+          renderer.domElement.style.cursor = 'pointer';
+        } else {
+          setHoveredInfo(null);
+          renderer.domElement.style.cursor = 'grab';
+        }
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      activePointers.delete(e.pointerId);
+      if (activePointers.size < 2) {
+        pinchStartDist = null;
+      }
+      if (isDragging) {
+        isDragging = false;
+        const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+        if (moved < 6) {
+          const hit = hitTestNode(e.clientX, e.clientY);
+          if (hit) {
+            stateRef.current.onSelectNode(hit.nodeId);
+            cameraControlRef.current?.focusNode(hit.nodeId, hit.layer);
+          }
+        }
+      }
+      renderer.domElement.releasePointerCapture?.(e.pointerId);
+    };
+
+    const onPointerLeave = () => {
+      parallaxX.target = 0;
+      parallaxY.target = 0;
+      setHoveredInfo(null);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      radiusSpring.target = Math.max(
+        5.5,
+        Math.min(30, radiusSpring.target + e.deltaY * 0.012)
+      );
+    };
+
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointermove', onPointerMove);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('pointercancel', onPointerUp);
+    renderer.domElement.addEventListener('pointerleave', onPointerLeave);
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: false });
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (!container) return;
+      const w = Math.max(1, container.clientWidth);
+      const h = Math.max(1, container.clientHeight);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    });
+    resizeObserver.observe(container);
+
+    let rafId = 0;
+    let lastTime = performance.now();
+
+    const animate = (now: number) => {
+      rafId = requestAnimationFrame(animate);
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+      lastTime = now;
+
+      const reduced = prefersReducedMotion();
+
+      if (!isDragging && !reduced) {
+        thetaSpring.target += orbitVelTheta * dt;
+        phiSpring.target = Math.max(
+          0.24,
+          Math.min(Math.PI - 0.28, phiSpring.target + orbitVelPhi * dt)
+        );
+        const friction = Math.exp(-5.5 * dt);
+        orbitVelTheta *= friction;
+        orbitVelPhi *= friction;
+      }
+
+      const theta = reduced
+        ? thetaSpring.target
+        : stepSpring1D(thetaSpring, dt, 150, 22) + stepSpring1D(parallaxX, dt, 90, 18);
+      const phi = reduced
+        ? phiSpring.target
+        : Math.max(
+            0.22,
+            Math.min(
+              Math.PI - 0.24,
+              stepSpring1D(phiSpring, dt, 150, 22) + stepSpring1D(parallaxY, dt, 90, 18)
+            )
+          );
+      const radius = reduced ? radiusSpring.target : stepSpring1D(radiusSpring, dt, 170, 24);
+      const [tx, ty, tz] = reduced
+        ? [targetSpring.x.target, targetSpring.y.target, targetSpring.z.target]
+        : stepSpring3D(targetSpring, dt, 130, 21);
+
+      camera.position.set(
+        tx + radius * Math.sin(phi) * Math.cos(theta),
+        ty + radius * Math.cos(phi),
+        tz + radius * Math.sin(phi) * Math.sin(theta)
+      );
+      camera.lookAt(tx, ty, tz);
+
+      const objs = sceneObjectsRef.current;
+      if (objs) {
+        const [px, py, pz] = reduced
+          ? [objs.pulseTarget.x, objs.pulseTarget.y, objs.pulseTarget.z]
+          : stepSpring3D(objs.pulsePosSpring, dt, 240, 24);
+        objs.activePulse.position.set(px, py, pz);
+        objs.pulseRing.position.set(px, py, pz);
+        objs.pulseRing.lookAt(camera.position);
+        objs.queryBeacon.rotation.y += reduced ? 0 : dt * 0.9;
+      }
+
+      renderer.render(scene, camera);
+    };
+
+    rafId = requestAnimationFrame(animate);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      resizeObserver.disconnect();
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointermove', onPointerMove);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('pointercancel', onPointerUp);
+      renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
+      renderer.domElement.removeEventListener('wheel', onWheel);
+      renderer.dispose();
+    };
+  }, []);
+
+  const staticGroupRef = useRef<THREE.Group | null>(null);
+
+  useEffect(() => {
+    const objs = sceneObjectsRef.current;
+    if (!objs) return;
+
+    if (staticGroupRef.current) {
+      objs.scene.remove(staticGroupRef.current);
+      staticGroupRef.current.traverse((child) => {
+        if ((child as THREE.Mesh).geometry) (child as THREE.Mesh).geometry.dispose();
+        const mat = (child as THREE.Mesh).material;
+        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+        else if (mat) mat.dispose();
+      });
+    }
+
+    const group = new THREE.Group();
+    staticGroupRef.current = group;
+
+    const maxLayer = topology.max_layer;
+    const isMultiLayer = algorithm === 'hnsw' && maxLayer > 0;
+    const activeMaxLayer = isMultiLayer ? maxLayer : 0;
+
+    // 1. Translucent layer planes + hairline grids
+    for (let l = 0; l <= activeMaxLayer; l++) {
+      if (!visibleLayers[l]) continue;
+      const y = getLayerY(l, maxLayer);
+      const planeSize = l === 0 ? 12.6 : Math.max(8.4, 12.6 - l * 1.1);
+
+      const planeGeo = new THREE.PlaneGeometry(planeSize, planeSize);
+      const planeMat = new THREE.MeshBasicMaterial({
+        color: l === 0 ? 0x0f172a : 0x111c33,
+        transparent: true,
+        opacity: l === 0 ? 0.34 : 0.2,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const plane = new THREE.Mesh(planeGeo, planeMat);
+      plane.rotation.x = -Math.PI / 2;
+      plane.position.y = y - 0.38;
+      group.add(plane);
+
+      const borderGeo = new THREE.EdgesGeometry(planeGeo);
+      const borderMat = new THREE.LineBasicMaterial({
+        color: l === activeMaxLayer && isMultiLayer ? 0x38bdf8 : 0x334155,
+        transparent: true,
+        opacity: l === 0 ? 0.42 : 0.55,
+      });
+      const border = new THREE.LineSegments(borderGeo, borderMat);
+      border.rotation.x = -Math.PI / 2;
+      border.position.y = y - 0.375;
+      group.add(border);
+
+      const grid = new THREE.GridHelper(planeSize, l === 0 ? 12 : 8, 0x1e293b, 0x131b2c);
+      grid.position.y = y - 0.37;
+      const gridMats = Array.isArray(grid.material) ? grid.material : [grid.material];
+      gridMats.forEach((m) => {
+        m.transparent = true;
+        m.opacity = l === 0 ? 0.32 : 0.22;
+      });
+      group.add(grid);
+    }
+
+    // 2. Vertical skip-connection pillars for promoted nodes (HNSW only)
+    if (isMultiLayer) {
+      const pillarPositions: number[] = [];
+      for (const id of renderNodeIds) {
+        const nodeMax = topology.node_max_layer[id] ?? 0;
+        if (nodeMax >= 1) {
+          const p0 = getNodePosition(dataset, topology, scale, id, 0);
+          const pTop = getNodePosition(dataset, topology, scale, id, nodeMax);
+          pillarPositions.push(p0.x, p0.y, p0.z, pTop.x, pTop.y, pTop.z);
+        }
+      }
+      if (pillarPositions.length > 0) {
+        const pillarGeo = new THREE.BufferGeometry();
+        pillarGeo.setAttribute(
+          'position',
+          new THREE.Float32BufferAttribute(pillarPositions, 3)
+        );
+        const pillarMat = new THREE.LineBasicMaterial({
+          color: 0x38bdf8,
+          transparent: true,
+          opacity: 0.2,
+        });
+        group.add(new THREE.LineSegments(pillarGeo, pillarMat));
+      }
+    }
+
+    // 3. Layer edges
+    const renderedSet = new Set(renderNodeIds);
+    for (let l = 0; l <= activeMaxLayer; l++) {
+      if (!visibleLayers[l]) continue;
+      const edges = topology.layer_edges[l] ?? [];
+      const edgePositions: number[] = [];
+      const maxEdgesForLayer = l === 0 ? 1800 : 900;
+      const stride = edges.length > maxEdgesForLayer ? Math.ceil(edges.length / maxEdgesForLayer) : 1;
+
+      for (let i = 0; i < edges.length; i += stride) {
+        const [u, v] = edges[i];
+        if (!renderedSet.has(u) || !renderedSet.has(v)) continue;
+        const pu = getNodePosition(dataset, topology, scale, u, l);
+        const pv = getNodePosition(dataset, topology, scale, v, l);
+        edgePositions.push(pu.x, pu.y, pu.z, pv.x, pv.y, pv.z);
+      }
+
+      if (edgePositions.length > 0) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(edgePositions, 3));
+        const mat = new THREE.LineBasicMaterial({
+          color:
+            algorithm === 'vamana'
+              ? 0xd97706
+              : l === 0
+              ? 0x334155
+              : l === 1
+              ? 0x0284c7
+              : 0x38bdf8,
+          transparent: true,
+          opacity: l === 0 ? 0.14 : l === 1 ? 0.28 : 0.45,
+        });
+        group.add(new THREE.LineSegments(geo, mat));
+      }
+    }
+
+    // 4. GPU-instanced node spheres
+    const instanceRefs: InstanceRef[] = [];
+    for (let l = 0; l <= activeMaxLayer; l++) {
+      if (!visibleLayers[l]) continue;
+      for (const id of renderNodeIds) {
+        const nodeMax = isMultiLayer ? topology.node_max_layer[id] ?? 0 : 0;
+        if (nodeMax >= l) {
+          instanceRefs.push({ nodeId: id, layer: l });
+        }
+      }
+    }
+
+    const sphereGeo = new THREE.SphereGeometry(0.068, 10, 8);
+    const sphereMat = new THREE.MeshStandardMaterial({
+      roughness: 0.35,
+      metalness: 0.15,
+    });
+    const instancedMesh = new THREE.InstancedMesh(
+      sphereGeo,
+      sphereMat,
+      Math.max(1, instanceRefs.length)
+    );
+    instancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+    instanceRefs.forEach((ref, idx) => {
+      const pos = getNodePosition(dataset, topology, scale, ref.nodeId, ref.layer);
+      dummy.position.copy(pos);
+      dummy.scale.setScalar(ref.layer > 0 ? 1.2 : 0.85);
+      dummy.updateMatrix();
+      instancedMesh.setMatrixAt(idx, dummy.matrix);
+      color.setHex(getClusterColorHex(dataset.clusters[ref.nodeId] ?? 0));
+      instancedMesh.setColorAt(idx, color);
+    });
+    instancedMesh.instanceMatrix.needsUpdate = true;
+    if (instancedMesh.instanceColor) instancedMesh.instanceColor.needsUpdate = true;
+
+    group.add(instancedMesh);
+    objs.scene.add(group);
+    objs.instancedMesh = instancedMesh;
+    objs.instanceRefs = instanceRefs;
+  }, [dataset, topology, scale, algorithm, visibleLayers, renderNodeIds]);
+
+  useEffect(() => {
+    const objs = sceneObjectsRef.current;
+    if (!objs) return;
+
+    const { traversalGroup, instancedMesh, instanceRefs, queryBeacon, activePulse, pulseRing } =
+      objs;
+
+    while (traversalGroup.children.length > 0) {
+      const child = traversalGroup.children[0];
+      traversalGroup.remove(child);
+      if ((child as THREE.Mesh).geometry) (child as THREE.Mesh).geometry.dispose();
+      const mat = (child as THREE.Mesh).material;
+      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+      else if (mat) mat.dispose();
+    }
+
+    const isMultiLayer = algorithm === 'hnsw' && topology.max_layer > 0;
+    const clampedStep = Math.max(0, Math.min(trace.steps.length - 1, currentStep));
+    const activeSteps = trace.steps.slice(0, clampedStep + 1);
+    const currentTraceStep = trace.steps[clampedStep];
+
+    const visitedNodes = new Set<number>();
+    const resultNodes = new Set<number>();
+    const prunedNodes = new Set<number>();
+
+    for (const st of activeSteps) {
+      visitedNodes.add(st.to_node);
+      if (st.from_node !== null) visitedNodes.add(st.from_node);
+      if (st.kind === 'result') resultNodes.add(st.to_node);
+      if (st.kind === 'prune') prunedNodes.add(st.to_node);
+    }
+
+    const qPos = getNodePosition(dataset, topology, scale, queryId, 0);
+    queryBeacon.position.set(qPos.x, qPos.y + 0.34, qPos.z);
+
+    let prevLayer = trace.max_layer;
+    const beamPoints: { from: THREE.Vector3; to: THREE.Vector3; hex: number; isCurrent: boolean }[] =
+      [];
+
+    for (let i = 0; i < activeSteps.length; i++) {
+      const st = activeSteps[i];
+      const stepLayer = isMultiLayer ? Math.min(topology.max_layer, st.layer) : 0;
+      const meta = STEP_KIND_META[st.kind];
+      const isCurrent = i === activeSteps.length - 1;
+
+      if (st.from_node !== null && (isCurrent || st.kind !== 'evaluate')) {
+        const fromLayer = st.kind === 'layer_descend' ? prevLayer : stepLayer;
+        const pFrom = getNodePosition(dataset, topology, scale, st.from_node, fromLayer);
+        const pTo = getNodePosition(dataset, topology, scale, st.to_node, stepLayer);
+        beamPoints.push({
+          from: pFrom,
+          to: pTo,
+          hex: meta.hex,
+          isCurrent,
+        });
+      }
+      prevLayer = stepLayer;
+    }
+
+    for (const seg of beamPoints) {
+      const dir = new THREE.Vector3().subVectors(seg.to, seg.from);
+      const len = dir.length();
+      if (len < 0.001) continue;
+
+      const radius = seg.isCurrent ? 0.042 : 0.022;
+      const cylGeo = new THREE.CylinderGeometry(radius, radius, len, 8, 1);
+      const cylMat = new THREE.MeshBasicMaterial({
+        color: seg.hex,
+        transparent: true,
+        opacity: seg.isCurrent ? 0.96 : 0.62,
+      });
+      const beam = new THREE.Mesh(cylGeo, cylMat);
+      beam.position.copy(seg.from).addScaledVector(dir, 0.5);
+      beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+      traversalGroup.add(beam);
+    }
+
+    if (currentTraceStep) {
+      const pulseLayer = isMultiLayer
+        ? Math.min(topology.max_layer, currentTraceStep.layer)
+        : 0;
+      const targetPos = getNodePosition(
+        dataset,
+        topology,
+        scale,
+        currentTraceStep.to_node,
+        pulseLayer
+      );
+      const stepHex = STEP_KIND_META[currentTraceStep.kind].hex;
+      (activePulse.material as THREE.MeshBasicMaterial).color.setHex(stepHex);
+      (pulseRing.material as THREE.MeshBasicMaterial).color.setHex(stepHex);
+
+      objs.pulseTarget.copy(targetPos);
+      if (objs.lastStepForPulse === -1) {
+        snapSpring3D(objs.pulsePosSpring, targetPos.x, targetPos.y, targetPos.z);
+      } else {
+        setSpring3DTarget(objs.pulsePosSpring, targetPos.x, targetPos.y, targetPos.z);
+      }
+      objs.lastStepForPulse = clampedStep;
+      activePulse.visible = true;
+      pulseRing.visible = true;
+    } else {
+      activePulse.visible = false;
+      pulseRing.visible = false;
+    }
+
+    if (instancedMesh) {
+      const dummy = new THREE.Object3D();
+      const color = new THREE.Color();
+      const activeNodeId = currentTraceStep?.to_node ?? -1;
+      const activeNodeLayer = currentTraceStep
+        ? isMultiLayer
+          ? Math.min(topology.max_layer, currentTraceStep.layer)
+          : 0
+        : -1;
+
+      instanceRefs.forEach((ref, idx) => {
+        const pos = getNodePosition(dataset, topology, scale, ref.nodeId, ref.layer);
+        dummy.position.copy(pos);
+
+        let scaleNode = ref.layer > 0 ? 1.18 : 0.8;
+        if (ref.nodeId === queryId && ref.layer === 0) {
+          color.setHex(0xffffff);
+          scaleNode = 2.15;
+        } else if (ref.nodeId === activeNodeId && ref.layer === activeNodeLayer) {
+          color.setHex(STEP_KIND_META[currentTraceStep?.kind ?? 'hop'].hex);
+          scaleNode = 2.05;
+        } else if (resultNodes.has(ref.nodeId) && ref.layer === 0) {
+          color.setHex(0x34d399);
+          scaleNode = 1.8;
+        } else if (prunedNodes.has(ref.nodeId)) {
+          color.setHex(0xfb7185);
+          scaleNode = 1.2;
+        } else if (visitedNodes.has(ref.nodeId)) {
+          color.setHex(0x38bdf8);
+          scaleNode = 1.38;
+        } else {
+          color.setHex(getClusterColorHex(dataset.clusters[ref.nodeId] ?? 0));
+          color.multiplyScalar(0.62);
+        }
+
+        dummy.scale.setScalar(scaleNode);
+        dummy.updateMatrix();
+        instancedMesh.setMatrixAt(idx, dummy.matrix);
+        instancedMesh.setColorAt(idx, color);
+      });
+
+      instancedMesh.instanceMatrix.needsUpdate = true;
+      if (instancedMesh.instanceColor) instancedMesh.instanceColor.needsUpdate = true;
+    }
+  }, [dataset, topology, scale, trace, algorithm, queryId, currentStep]);
+
+  if (!webglSupported) {
+    return (
+      <div className="relative flex h-full w-full flex-col items-center justify-center bg-[#090B10] p-6 text-center">
+        <div className="max-w-lg rounded-xl border border-slate-800 bg-slate-900/70 p-6">
+          <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
+            <Layers className="h-5 w-5" />
+          </div>
+          <h3 className="text-base font-semibold text-slate-100">
+            WebGL Fallback — Topological Summary
+          </h3>
+          <p className="mt-1.5 text-sm text-slate-400">
+            Hardware WebGL is unavailable in this browser context. All search traces, hop
+            timelines, Recall@10 telemetry, and benchmark charts remain fully interactive.
+          </p>
+          <div className="mt-4 grid grid-cols-2 gap-2 text-left font-mono text-xs text-slate-300">
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+              <div className="text-slate-500">Vectors</div>
+              <div className="mt-0.5 text-slate-100">{dataset.count.toLocaleString()}</div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+              <div className="text-slate-500">Max Layer</div>
+              <div className="mt-0.5 text-slate-100">L{topology.max_layer}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative h-full w-full overflow-hidden bg-[#090B10]">
+      <div
+        ref={containerRef}
+        className="h-full w-full select-none"
+        aria-label="3D Hierarchical ANN Graph Canvas — drag to orbit, scroll or pinch to zoom, tap any node to search"
+      />
+
+      <button
+        type="button"
+        onClick={() => cameraControlRef.current?.reset()}
+        title="Reset 3D camera orbit"
+        className="absolute right-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-lg border border-slate-700/60 bg-[#10141E]/85 px-2.5 py-1.5 font-mono text-[11px] text-slate-300 backdrop-blur-md transition hover:border-sky-400/50 hover:text-sky-300 lg:right-[332px]"
+      >
+        <RotateCcw className="h-3.5 w-3.5" />
+        Reset View
+      </button>
+
+      {hoveredInfo && (
+        <div
+          className="pointer-events-none absolute z-30 rounded-lg border border-sky-400/40 bg-[#0D111A]/95 px-2.5 py-1.5 shadow-xl backdrop-blur-md"
+          style={{
+            left: Math.min(hoveredInfo.x + 14, (containerRef.current?.clientWidth ?? 800) - 190),
+            top: Math.max(12, hoveredInfo.y - 44),
+          }}
+        >
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-xs font-semibold text-slate-100">
+              {hoveredInfo.label}
+            </span>
+            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+              L{hoveredInfo.maxLayer}
+            </span>
+          </div>
+          <div className="mt-0.5 text-[10px] text-slate-400">
+            #{hoveredInfo.nodeId} · {hoveredInfo.clusterName} · Click to query
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

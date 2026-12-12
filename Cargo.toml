@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ann-core",
+    "crates/ann-hnsw",
+    "crates/ann-ivfpq",
+    "crates/ann-vamana",
+    "crates/ann-bench",
+    "crates/ann-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/jacobmcgreen/vector-atlas"
+
+[workspace.dependencies]
+ann-core = { path = "crates/ann-core" }
+ann-hnsw = { path = "crates/ann-hnsw" }
+ann-ivfpq = { path = "crates/ann-ivfpq" }
+ann-vamana = { path = "crates/ann-vamana" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rand = "0.8"
+rand_chacha = "0.3"
+rayon = "1.10"
+thiserror = "2.0"
+wasm-bindgen = "0.2"
+serde-wasm-bindgen = "0.6"
+js-sys = "0.3"

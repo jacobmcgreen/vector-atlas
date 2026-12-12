@@ -1,0 +1,16 @@
+{
+  "name": "ann-wasm",
+  "type": "module",
+  "version": "0.1.0",
+  "license": "MIT",
+  "files": [
+    "ann_wasm_bg.wasm",
+    "ann_wasm.js",
+    "ann_wasm.d.ts"
+  ],
+  "main": "ann_wasm.js",
+  "types": "ann_wasm.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

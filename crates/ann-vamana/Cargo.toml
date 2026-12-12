@@ -1,0 +1,11 @@
+[package]
+name = "ann-vamana"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ann-core.workspace = true
+serde.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
