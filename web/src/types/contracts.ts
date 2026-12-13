@@ -74,6 +74,42 @@ export type HnswBuildStage = {
   edges_upper: [number, number][][];
 };
 
+export type RetrievalMode = 'hybrid' | 'dense' | 'bm25';
+
+export interface ArxivPaper {
+  arxiv_id: string;
+  title: string;
+  authors: string[];
+  year: number;
+  category: string;
+  category_name: string;
+  abstract_text: string;
+  url: string;
+}
+
+export interface HybridSearchHit {
+  id: number;
+  rrf_score: number;
+  dense_rank: number | null;
+  bm25_rank: number | null;
+  dense_distance: number | null;
+  bm25_score: number | null;
+  snippet: string;
+  matched_terms: string[];
+}
+
+export interface HybridSearchResult {
+  query_coord3d: [number, number, number];
+  matched_tokens: string[];
+  unknown_tokens: string[];
+  retrieval_mode: RetrievalMode;
+  trace: SearchTrace;
+  exact_recall_at_10: number;
+  returned_count: number;
+  ground_truth_count: number;
+  hits: HybridSearchHit[];
+}
+
 export type Dataset3D = {
   name: string;
   dim: number;
@@ -84,6 +120,7 @@ export type Dataset3D = {
   clusters: number[];
   topology: GraphTopology;
   cluster_names?: string[];
+  papers?: ArxivPaper[];
   pca?: PcaProjection;
   voronoi?: VoronoiCentroid[];
   vamana_prune_diff?: VamanaPruneDiff;
@@ -289,6 +326,20 @@ export const ALGORITHM_CONFIGS: Record<AlgorithmId, AlgorithmConfig> = {
       'Evaluates every vector in contiguous f32 memory using WASM SIMD128 / NEON / AVX2 unrolled dot/L2 kernels and maintains a max-heap of top-k exact neighbors.',
     complexity: 'O(N·d) exact scan · 1.0× raw vector memory',
   },
+};
+
+export const ARXIV_CATEGORY_META: Record<
+  string,
+  { name: string; color: string }
+> = {
+  'cs.AI': { name: 'Artificial Intelligence', color: '#22D3EE' },
+  'cs.LG': { name: 'Machine Learning', color: '#38BDF8' },
+  'cs.CL': { name: 'Language & LLMs', color: '#34D399' },
+  'cs.CV': { name: 'Computer Vision', color: '#818CF8' },
+  'cs.RO': { name: 'Robotics', color: '#F59E0B' },
+  'cs.DB': { name: 'Databases & Systems', color: '#A78BFA' },
+  'cs.CR': { name: 'Security & Privacy', color: '#FB7185' },
+  'cs.DC': { name: 'Distributed Computing', color: '#2DD4BF' },
 };
 
 export const STEP_KIND_META: Record<

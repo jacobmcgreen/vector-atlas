@@ -2,15 +2,18 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const __wbg_vectoratlasengine_free: (a: number, b: number) => void;
+export const vectoratlasengine_bm25_memory_bytes: (a: number) => number;
 export const vectoratlasengine_count: (a: number) => number;
 export const vectoratlasengine_dim: (a: number) => number;
 export const vectoratlasengine_exact_top_k: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const vectoratlasengine_exact_top_k_id: (a: number, b: number, c: number) => [number, number, number];
 export const vectoratlasengine_get_topology: (a: number, b: number, c: number) => [number, number, number];
 export const vectoratlasengine_get_vector: (a: number, b: number) => [number, number, number, number];
+export const vectoratlasengine_has_documents: (a: number) => number;
 export const vectoratlasengine_has_vocab: (a: number) => number;
 export const vectoratlasengine_index_stats: (a: number) => [number, number, number];
 export const vectoratlasengine_labels: (a: number) => [number, number, number];
+export const vectoratlasengine_load_documents: (a: number, b: number, c: number) => [number, number, number];
 export const vectoratlasengine_load_vocab: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const vectoratlasengine_metric_name: (a: number) => [number, number];
 export const vectoratlasengine_new: (a: number, b: number, c: number, d: number) => [number, number, number];
@@ -23,6 +26,7 @@ export const vectoratlasengine_search_filtered_inline: (a: number, b: number, c:
 export const vectoratlasengine_search_filtered_inline_vec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
 export const vectoratlasengine_search_filtered_post: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const vectoratlasengine_search_filtered_post_vec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+export const vectoratlasengine_search_hybrid: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number];
 export const vectoratlasengine_search_id_with_trace: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const vectoratlasengine_search_with_trace: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
 export const vectoratlasengine_set_pca: (a: number, b: number, c: number) => [number, number];

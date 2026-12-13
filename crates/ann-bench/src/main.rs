@@ -16,6 +16,8 @@ struct CliArgs {
     dataset: Option<PathBuf>,
     dataset_3d: Option<PathBuf>,
     meta_3d: Option<PathBuf>,
+    arxiv_vbin: Option<PathBuf>,
+    arxiv_meta: Option<PathBuf>,
     vocab: Option<PathBuf>,
     queries: usize,
     metric: Metric,
@@ -29,6 +31,8 @@ impl Default for CliArgs {
             dataset: None,
             dataset_3d: None,
             meta_3d: None,
+            arxiv_vbin: None,
+            arxiv_meta: None,
             vocab: None,
             queries: 1000,
             metric: Metric::Cosine,
@@ -60,6 +64,52 @@ struct Dataset3DOutput {
     metric: String,
     count: usize,
     labels: Vec<String>,
+    coords3d: Vec<[f32; 3]>,
+    clusters: Vec<usize>,
+    cluster_names: Vec<String>,
+    pca: PcaProjection,
+    topology: GraphTopology,
+    voronoi: Vec<VoronoiCentroid>,
+    vamana_prune_diff: VamanaPruneDiff,
+    hnsw_build_stages: Vec<HnswBuildStage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArxivPaperMeta {
+    id: usize,
+    arxiv_id: String,
+    title: String,
+    authors: Vec<String>,
+    year: u16,
+    category: String,
+    category_name: String,
+    cluster: usize,
+    abstract_text: String,
+    url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArxivMetaInput {
+    name: String,
+    dim: usize,
+    metric: String,
+    count: usize,
+    labels: Vec<String>,
+    coords3d: Vec<[f32; 3]>,
+    clusters: Vec<usize>,
+    cluster_names: Vec<String>,
+    pca: PcaProjection,
+    papers: Vec<ArxivPaperMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Arxiv3DOutput {
+    name: String,
+    dim: usize,
+    metric: String,
+    count: usize,
+    labels: Vec<String>,
+    papers: Vec<ArxivPaperMeta>,
     coords3d: Vec<[f32; 3]>,
     clusters: Vec<usize>,
     cluster_names: Vec<String>,
@@ -107,6 +157,14 @@ where
                 let p = iter.next().ok_or("--meta-3d requires a path")?;
                 cfg.meta_3d = Some(PathBuf::from(p));
             }
+            "--arxiv-vbin" => {
+                let p = iter.next().ok_or("--arxiv-vbin requires a path")?;
+                cfg.arxiv_vbin = Some(PathBuf::from(p));
+            }
+            "--arxiv-meta" => {
+                let p = iter.next().ok_or("--arxiv-meta requires a path")?;
+                cfg.arxiv_meta = Some(PathBuf::from(p));
+            }
             "--vocab" => {
                 let p = iter.next().ok_or("--vocab requires a path")?;
                 cfg.vocab = Some(PathBuf::from(p));
@@ -143,6 +201,8 @@ fn print_help() {
            --dataset <vbin>      Path to .vbin dataset (default: synthetic 1000x64)\n  \
            --dataset-3d <vbin>   Path to .vbin 3D explorer dataset\n  \
            --meta-3d <json>      Path to 3D PCA/cluster metadata JSON\n  \
+           --arxiv-vbin <vbin>   Path to ArXiv .vbin dataset (exports arxiv-3d.json)\n  \
+           --arxiv-meta <json>   Path to ArXiv metadata JSON\n  \
            --vocab <bin>         Path to VQB1 SQ8 vocabulary binary\n  \
            --queries <n>         Number of held-out query vectors (default: 1000)\n  \
            --metric <m>          Metric: l2 | cosine | dot (default: cosine)\n  \
@@ -516,67 +576,95 @@ fn build_voronoi_centroids(
     out
 }
 
+struct Built3DArtifacts {
+    topology: GraphTopology,
+    voronoi: Vec<VoronoiCentroid>,
+    vamana_prune_diff: VamanaPruneDiff,
+    hnsw_build_stages: Vec<HnswBuildStage>,
+}
+
+fn build_3d_artifacts(
+    ds_3d: &VectorDataset,
+    pca: &PcaProjection,
+    coords3d: &[[f32; 3]],
+    nlist: usize,
+    max_visual_edges: usize,
+) -> Built3DArtifacts {
+    let (hnsw_3d, hnsw_build_stages) = HnswIndex::build_with_snapshots(
+        ds_3d,
+        Metric::Cosine,
+        HnswConfig {
+            m: 12,
+            m_max0: 24,
+            ef_construction: 100,
+            ef_search: 48,
+            seed: 42,
+        },
+        6,
+    );
+    let topology = hnsw_3d.export_topology();
+
+    let (_, vamana_prune_diff) = VamanaIndex::build_with_prune_diff(
+        ds_3d,
+        Metric::Cosine,
+        VamanaConfig {
+            r_max_degree: 24,
+            l_build: 48,
+            l_search: 48,
+            alpha: 1.2,
+            seed: 42,
+        },
+        max_visual_edges,
+    );
+
+    let ivf_3d = IvfPqIndex::build(
+        ds_3d,
+        Metric::Cosine,
+        IvfPqConfig {
+            nlist,
+            m_subspaces: ds_3d.dim.clamp(1, 20),
+            nbits: 8,
+            nprobe: 4,
+            kmeans_iters: 15,
+            rerank_top: 0,
+            seed: 42,
+        },
+    );
+
+    let voronoi = build_voronoi_centroids(&ivf_3d, pca, coords3d);
+
+    Built3DArtifacts {
+        topology,
+        voronoi,
+        vamana_prune_diff,
+        hnsw_build_stages,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn export_outputs(
     export_dir: &Path,
-    suite: &BenchmarkSuite,
+    suite: Option<&BenchmarkSuite>,
     dataset_3d_path: Option<&Path>,
     meta_3d_path: Option<&Path>,
+    arxiv_vbin_path: Option<&Path>,
+    arxiv_meta_path: Option<&Path>,
     vocab_path: Option<&Path>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(export_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
 
-    let bench_path = export_dir.join("benchmarks.json");
-    let bench_json = serde_json::to_string_pretty(suite)
-        .map_err(|e| format!("serialize benchmarks.json failed: {e}"))?;
-    std::fs::write(&bench_path, bench_json)
-        .map_err(|e| format!("write {} failed: {e}", bench_path.display()))?;
-    println!("Exported {}", bench_path.display());
+    if let Some(suite) = suite {
+        let bench_path = export_dir.join("benchmarks.json");
+        let bench_json = serde_json::to_string_pretty(suite)
+            .map_err(|e| format!("serialize benchmarks.json failed: {e}"))?;
+        std::fs::write(&bench_path, bench_json)
+            .map_err(|e| format!("write {} failed: {e}", bench_path.display()))?;
+        println!("Exported {}", bench_path.display());
+    }
 
     if let Some(ds3d_src) = dataset_3d_path {
         let ds_3d = VectorDataset::load_vbin(ds3d_src)
             .map_err(|e| format!("load {} failed: {e}", ds3d_src.display()))?;
-
-        let (hnsw_3d, hnsw_build_stages) = HnswIndex::build_with_snapshots(
-            &ds_3d,
-            Metric::Cosine,
-            HnswConfig {
-                m: 12,
-                m_max0: 24,
-                ef_construction: 100,
-                ef_search: 48,
-                seed: 42,
-            },
-            6,
-        );
-        let topology = hnsw_3d.export_topology();
-
-        let (_, vamana_prune_diff) = VamanaIndex::build_with_prune_diff(
-            &ds_3d,
-            Metric::Cosine,
-            VamanaConfig {
-                r_max_degree: 24,
-                l_build: 48,
-                l_search: 48,
-                alpha: 1.2,
-                seed: 42,
-            },
-            2500,
-        );
-
-        let ivf_3d = IvfPqIndex::build(
-            &ds_3d,
-            Metric::Cosine,
-            IvfPqConfig {
-                nlist: 24,
-                m_subspaces: ds_3d.dim.clamp(1, 20),
-                nbits: 8,
-                nprobe: 4,
-                kmeans_iters: 15,
-                rerank_top: 0,
-                seed: 42,
-            },
-        );
-
         let meta_path = meta_3d_path.ok_or("--meta-3d is required when --dataset-3d is given")?;
         let raw = std::fs::read_to_string(meta_path)
             .map_err(|e| format!("read {} failed: {e}", meta_path.display()))?;
@@ -591,7 +679,7 @@ fn export_outputs(
             ));
         }
 
-        let voronoi = build_voronoi_centroids(&ivf_3d, &meta.pca, &meta.coords3d);
+        let artifacts = build_3d_artifacts(&ds_3d, &meta.pca, &meta.coords3d, 24, 2500);
 
         let out = Dataset3DOutput {
             name: meta.name,
@@ -603,10 +691,10 @@ fn export_outputs(
             clusters: meta.clusters,
             cluster_names: meta.cluster_names,
             pca: meta.pca,
-            topology,
-            voronoi,
-            vamana_prune_diff,
-            hnsw_build_stages,
+            topology: artifacts.topology,
+            voronoi: artifacts.voronoi,
+            vamana_prune_diff: artifacts.vamana_prune_diff,
+            hnsw_build_stages: artifacts.hnsw_build_stages,
         };
         let ds_path = export_dir.join("dataset-3d.json");
         let ds_json = serde_json::to_string(&out)
@@ -640,6 +728,65 @@ fn export_outputs(
                 println!("Removed legacy {}", legacy_vbin.display());
             }
         }
+    }
+
+    if let Some(arxiv_src) = arxiv_vbin_path {
+        let ds_arxiv = VectorDataset::load_vbin(arxiv_src)
+            .map_err(|e| format!("load {} failed: {e}", arxiv_src.display()))?;
+        let meta_path =
+            arxiv_meta_path.ok_or("--arxiv-meta is required when --arxiv-vbin is given")?;
+        let raw = std::fs::read_to_string(meta_path)
+            .map_err(|e| format!("read {} failed: {e}", meta_path.display()))?;
+        let meta: ArxivMetaInput = serde_json::from_str(&raw)
+            .map_err(|e| format!("parse {} failed: {e}", meta_path.display()))?;
+
+        if meta.count != ds_arxiv.len() || meta.papers.len() != ds_arxiv.len() {
+            return Err(format!(
+                "arxiv meta count ({}, papers={}) does not match arxiv vbin count ({})",
+                meta.count,
+                meta.papers.len(),
+                ds_arxiv.len()
+            ));
+        }
+
+        let artifacts = build_3d_artifacts(&ds_arxiv, &meta.pca, &meta.coords3d, 16, 2000);
+        let out = Arxiv3DOutput {
+            name: meta.name,
+            dim: meta.dim,
+            metric: meta.metric,
+            count: meta.count,
+            labels: meta.labels,
+            papers: meta.papers,
+            coords3d: meta.coords3d,
+            clusters: meta.clusters,
+            cluster_names: meta.cluster_names,
+            pca: meta.pca,
+            topology: artifacts.topology,
+            voronoi: artifacts.voronoi,
+            vamana_prune_diff: artifacts.vamana_prune_diff,
+            hnsw_build_stages: artifacts.hnsw_build_stages,
+        };
+        let arxiv_json_path = export_dir.join("arxiv-3d.json");
+        let arxiv_json = serde_json::to_string(&out)
+            .map_err(|e| format!("serialize arxiv-3d.json failed: {e}"))?;
+        std::fs::write(&arxiv_json_path, &arxiv_json)
+            .map_err(|e| format!("write {} failed: {e}", arxiv_json_path.display()))?;
+        println!(
+            "Exported {} ({:.1} KiB, {:.2} MiB)",
+            arxiv_json_path.display(),
+            arxiv_json.len() as f64 / 1024.0,
+            arxiv_json.len() as f64 / (1024.0 * 1024.0)
+        );
+
+        let vbin_dest = export_dir.join("arxiv_1600.vbin");
+        std::fs::copy(arxiv_src, &vbin_dest).map_err(|e| {
+            format!(
+                "copy {} -> {} failed: {e}",
+                arxiv_src.display(),
+                vbin_dest.display()
+            )
+        })?;
+        println!("Copied {}", vbin_dest.display());
     }
 
     let resolved_vocab = vocab_path.map(PathBuf::from).or_else(|| {
@@ -677,50 +824,60 @@ fn main() {
         }
     };
 
-    let (dataset, dataset_name) = match &cfg.dataset {
-        Some(path) => {
-            let ds = VectorDataset::load_vbin(path).unwrap_or_else(|e| {
-                eprintln!("Failed to load {}: {e}", path.display());
-                std::process::exit(1);
-            });
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("dataset")
-                .to_string();
-            (ds, name)
-        }
-        None => (
-            VectorDataset::generate_clustered(1000, 64, 16, 42),
-            "synthetic-1000x64".to_string(),
-        ),
-    };
+    let should_run_bench =
+        cfg.dataset.is_some() || (cfg.arxiv_vbin.is_none() && cfg.dataset_3d.is_none());
 
-    let suite = run_suite(&dataset, &dataset_name, &cfg);
-    println!(
-        "Benchmark summary ({}, n={}, dim={}, q={}, metric={}):",
-        suite.dataset_name, suite.num_vectors, suite.dim, suite.num_queries, suite.metric
-    );
-    for p in &suite.points {
+    let suite = if should_run_bench {
+        let (dataset, dataset_name) = match &cfg.dataset {
+            Some(path) => {
+                let ds = VectorDataset::load_vbin(path).unwrap_or_else(|e| {
+                    eprintln!("Failed to load {}: {e}", path.display());
+                    std::process::exit(1);
+                });
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("dataset")
+                    .to_string();
+                (ds, name)
+            }
+            None => (
+                VectorDataset::generate_clustered(1000, 64, 16, 42),
+                "synthetic-1000x64".to_string(),
+            ),
+        };
+
+        let suite = run_suite(&dataset, &dataset_name, &cfg);
         println!(
-            "  {:<12} {:<10}={:<6} recall@10={:.4}  qps={:>9.1}  evals={:>8.1}  mem={:.2} MiB  build={:.1} ms",
-            p.algorithm,
-            p.param_name,
-            p.param_value,
-            p.recall_at_10,
-            p.qps,
-            p.avg_distance_evals,
-            p.memory_bytes as f64 / (1024.0 * 1024.0),
-            p.build_time_ms
+            "Benchmark summary ({}, n={}, dim={}, q={}, metric={}):",
+            suite.dataset_name, suite.num_vectors, suite.dim, suite.num_queries, suite.metric
         );
-    }
+        for p in &suite.points {
+            println!(
+                "  {:<12} {:<10}={:<6} recall@10={:.4}  qps={:>9.1}  evals={:>8.1}  mem={:.2} MiB  build={:.1} ms",
+                p.algorithm,
+                p.param_name,
+                p.param_value,
+                p.recall_at_10,
+                p.qps,
+                p.avg_distance_evals,
+                p.memory_bytes as f64 / (1024.0 * 1024.0),
+                p.build_time_ms
+            );
+        }
+        Some(suite)
+    } else {
+        None
+    };
 
     if let Some(export_dir) = &cfg.export_dir {
         if let Err(err) = export_outputs(
             export_dir,
-            &suite,
+            suite.as_ref(),
             cfg.dataset_3d.as_deref(),
             cfg.meta_3d.as_deref(),
+            cfg.arxiv_vbin.as_deref(),
+            cfg.arxiv_meta.as_deref(),
             cfg.vocab.as_deref(),
         ) {
             eprintln!("Export failed: {err}");

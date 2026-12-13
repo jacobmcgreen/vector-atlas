@@ -1,20 +1,32 @@
 @import "tailwindcss";
 
 @theme {
+  --font-serif: "Instrument Serif", Georgia, "Times New Roman", serif;
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 :root {
   color-scheme: dark;
-  --va-bg: #090B10;
-  --va-surface: rgba(16, 20, 30, 0.84);
+  --va-bg: #07090E;
+  --va-surface: rgba(12, 16, 24, 0.88);
+  --va-surface-elevated: rgba(16, 21, 32, 0.94);
   --va-border: rgba(148, 163, 184, 0.14);
+  --va-border-strong: rgba(148, 163, 184, 0.24);
 }
 
 html {
-  background-color: #090B10;
+  background-color: #07090E;
   scroll-behavior: smooth;
+}
+
+body {
+  background-color: #07090E;
+  font-family: var(--font-sans);
+}
+
+.font-display {
+  font-family: var(--font-serif);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -56,7 +68,7 @@ input[type="range"].va-range {
 input[type="range"].va-range::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 9999px;
-  background: rgba(148, 163, 184, 0.22);
+  background: rgba(148, 163, 184, 0.2);
 }
 
 input[type="range"].va-range::-webkit-slider-thumb {
@@ -65,10 +77,10 @@ input[type="range"].va-range::-webkit-slider-thumb {
   width: 14px;
   height: 14px;
   border-radius: 9999px;
-  background: #38bdf8;
-  border: 2px solid #090b10;
+  background: #22d3ee;
+  border: 2px solid #07090e;
   margin-top: -5px;
-  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.5);
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.45);
   transition: transform 0.12s ease;
 }
 
@@ -79,19 +91,19 @@ input[type="range"].va-range::-webkit-slider-thumb:hover {
 input[type="range"].va-range::-moz-range-track {
   height: 4px;
   border-radius: 9999px;
-  background: rgba(148, 163, 184, 0.22);
+  background: rgba(148, 163, 184, 0.2);
 }
 
 input[type="range"].va-range::-moz-range-thumb {
   width: 14px;
   height: 14px;
   border-radius: 9999px;
-  background: #38bdf8;
-  border: 2px solid #090b10;
-  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.5);
+  background: #22d3ee;
+  border: 2px solid #07090e;
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.45);
 }
 
-/* Subtle scrollbar for telemetry lists */
+/* Subtle scrollbar for telemetry and paper lists */
 .va-scroll::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -104,5 +116,5 @@ input[type="range"].va-range::-moz-range-thumb {
   border-radius: 9999px;
 }
 .va-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.36);
 }

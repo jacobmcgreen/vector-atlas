@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ann-core",
     "crates/ann-hnsw",
+    "crates/ann-hybrid",
     "crates/ann-ivfpq",
     "crates/ann-quant",
     "crates/ann-vamana",
@@ -19,6 +20,7 @@ repository = "https://github.com/jacobmcgreen/vector-atlas"
 [workspace.dependencies]
 ann-core = { path = "crates/ann-core" }
 ann-hnsw = { path = "crates/ann-hnsw" }
+ann-hybrid = { path = "crates/ann-hybrid" }
 ann-ivfpq = { path = "crates/ann-ivfpq" }
 ann-quant = { path = "crates/ann-quant" }
 ann-vamana = { path = "crates/ann-vamana" }

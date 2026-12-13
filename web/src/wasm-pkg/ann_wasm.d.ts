@@ -9,6 +9,10 @@ export class VectorAtlasEngine {
     free(): void;
     [Symbol.dispose](): void;
     /**
+     * Approximate heap memory in bytes used by the BM25 inverted index (`0` if not loaded).
+     */
+    bm25_memory_bytes(): number;
+    /**
      * Number of vectors loaded in the dataset.
      */
     count(): number;
@@ -33,6 +37,10 @@ export class VectorAtlasEngine {
      */
     get_vector(id: number): Float32Array;
     /**
+     * Returns `true` if document texts & BM25 index are loaded.
+     */
+    has_documents(): boolean;
+    /**
      * Returns `true` if a `VocabSq8` table is currently loaded.
      */
     has_vocab(): boolean;
@@ -44,6 +52,10 @@ export class VectorAtlasEngine {
      * Returns all dataset labels as a JS array of strings.
      */
     labels(): any;
+    /**
+     * Loads JSON-encoded document texts (`[{ title, abstract_text }]`) and builds the BM25 index.
+     */
+    load_documents(docs_json: string): number;
     /**
      * Loads a `VQB1` Int8 vocabulary binary and optional JSON-encoded `PcaProjection`.
      */
@@ -96,6 +108,12 @@ export class VectorAtlasEngine {
      */
     search_filtered_post_vec(query: Float32Array | number[], k: number, ef: number, allowed: Uint8Array | number[]): any;
     /**
+     * Hybrid search combining `VocabSq8` dense vector ANN retrieval, `Bm25Index` lexical search,
+     * Reciprocal Rank Fusion (`rrf_fuse`), optional predicate filtering (`allowed`, `filter_strategy`),
+     * and grounded abstract snippet highlighting.
+     */
+    search_hybrid(query_text: string, algorithm: string, k: number, param: number, retrieval_mode: string, allowed?: Uint8Array | number[] | null, filter_strategy?: string | null): any;
+    /**
      * Searches with full step-by-step trace using a dataset vector ID as the query.
      */
     search_id_with_trace(algorithm: string, query_id: number, k: number, param: number): any;
@@ -122,15 +140,18 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_vectoratlasengine_free: (a: number, b: number) => void;
+    readonly vectoratlasengine_bm25_memory_bytes: (a: number) => number;
     readonly vectoratlasengine_count: (a: number) => number;
     readonly vectoratlasengine_dim: (a: number) => number;
     readonly vectoratlasengine_exact_top_k: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly vectoratlasengine_exact_top_k_id: (a: number, b: number, c: number) => [number, number, number];
     readonly vectoratlasengine_get_topology: (a: number, b: number, c: number) => [number, number, number];
     readonly vectoratlasengine_get_vector: (a: number, b: number) => [number, number, number, number];
+    readonly vectoratlasengine_has_documents: (a: number) => number;
     readonly vectoratlasengine_has_vocab: (a: number) => number;
     readonly vectoratlasengine_index_stats: (a: number) => [number, number, number];
     readonly vectoratlasengine_labels: (a: number) => [number, number, number];
+    readonly vectoratlasengine_load_documents: (a: number, b: number, c: number) => [number, number, number];
     readonly vectoratlasengine_load_vocab: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly vectoratlasengine_metric_name: (a: number) => [number, number];
     readonly vectoratlasengine_new: (a: number, b: number, c: number, d: number) => [number, number, number];
@@ -143,6 +164,7 @@ export interface InitOutput {
     readonly vectoratlasengine_search_filtered_inline_vec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly vectoratlasengine_search_filtered_post: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly vectoratlasengine_search_filtered_post_vec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly vectoratlasengine_search_hybrid: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number];
     readonly vectoratlasengine_search_id_with_trace: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly vectoratlasengine_search_with_trace: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly vectoratlasengine_set_pca: (a: number, b: number, c: number) => [number, number];

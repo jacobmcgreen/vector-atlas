@@ -168,7 +168,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
 
       <div className="grid gap-5 lg:grid-cols-12">
         {/* SVG Plot */}
-        <div className="rounded-xl border border-slate-800 bg-[#0D111A] p-3 sm:p-4 lg:col-span-8">
+        <div className="rounded-xl border border-slate-800/80 bg-[#0C1018] p-3 sm:p-4 lg:col-span-8">
           <svg
             viewBox={`0 0 ${SVG_W} ${SVG_H}`}
             className="h-auto w-full select-none"
@@ -354,7 +354,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
         </div>
 
         {/* Linked Parameter Callout Card */}
-        <div className="flex flex-col justify-between gap-4 rounded-xl border border-slate-800 bg-[#0D111A] p-4 lg:col-span-4">
+        <div className="flex flex-col justify-between gap-4 rounded-xl border border-slate-800/80 bg-[#0C1018] p-4 lg:col-span-4">
           {activePt ? (
             <div>
               <div className="flex items-center justify-between">

@@ -8,14 +8,21 @@ import {
   type EngineMode,
   type ExplorerMode,
   type FilterStrategy,
+  type RetrievalMode,
 } from './types/contracts';
+import { LiquidRevealHero } from './components/LiquidRevealHero';
+import { ScrollFlythrough } from './components/ScrollFlythrough';
 import { HnswExplorerCanvas } from './components/HnswExplorerCanvas';
 import { QueryAndModeBar } from './components/QueryAndModeBar';
 import { ControlDock } from './components/ControlDock';
 import { TelemetryStrip } from './components/TelemetryStrip';
 import { HopTimeline } from './components/HopTimeline';
+import { PaperResultsPanel } from './components/PaperResultsPanel';
 import { ParetoChart } from './components/ParetoChart';
 import { MemoryAndArchitecture } from './components/MemoryAndArchitecture';
+import { EnterpriseSimulator } from './components/EnterpriseSimulator';
+import { BlueprintCylinder } from './components/BlueprintCylinder';
+import type { EnterpriseWorkload } from './utils/costModel';
 import { prefersReducedMotion } from './utils/physics';
 import { buildShareUrl, parseUrlState, syncUrlState } from './utils/urlState';
 import {
@@ -24,9 +31,25 @@ import {
   parseByoVectors,
   type SampleManifoldKind,
 } from './utils/byoParser';
-import { Cpu, Sliders, Compass } from 'lucide-react';
+import { Compass, Cpu, Layers, Sliders, Sparkles, X } from 'lucide-react';
 
-const SESSION_REVEAL_KEY = 'va_intro_seen';
+const DEFAULT_WORKLOAD: EnterpriseWorkload = {
+  corpusSize: 25_000_000,
+  dim: 1536,
+  targetQps: 800,
+  minRecall: 0.95,
+  filterSelectivity: 0.25,
+};
+
+function scrollToSection(id: string): void {
+  if (typeof document === 'undefined') return;
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.scrollIntoView({
+    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+    block: 'start',
+  });
+}
 
 export function App(): React.ReactElement {
   const engineRef = useRef<AnnEngineAdapter | null>(null);
@@ -39,7 +62,7 @@ export function App(): React.ReactElement {
     return parseUrlState(search, {
       mode: 'explore',
       algo: 'hnsw',
-      q: 'king - man + woman',
+      q: 'FlashAttention GPU memory bandwidth',
       param: ALGORITHM_CONFIGS.hnsw.defaultParam,
     });
   }, []);
@@ -57,32 +80,11 @@ export function App(): React.ReactElement {
   const [isCustomByo, setIsCustomByo] = useState(false);
   const [byoError, setByoError] = useState<string | null>(null);
 
-  // Effect #8: Clip-path reveal once per session, skipped under prefers-reduced-motion
-  const [shouldRevealIntro] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    if (prefersReducedMotion()) return false;
-    try {
-      return window.sessionStorage.getItem(SESSION_REVEAL_KEY) !== '1';
-    } catch {
-      return false;
-    }
-  });
-
-  useEffect(() => {
-    if (!shouldRevealIntro) return;
-    const timer = window.setTimeout(() => {
-      try {
-        window.sessionStorage.setItem(SESSION_REVEAL_KEY, '1');
-      } catch {
-        // ignore storage errors
-      }
-    }, 850);
-    return () => window.clearTimeout(timer);
-  }, [shouldRevealIntro]);
-
   const hasUserInteractedRef = useRef(false);
 
+  // Act 3 Research Lab state
   const [mode, setMode] = useState<ExplorerMode>(initialUrlState.mode);
+  const [retrievalMode, setRetrievalMode] = useState<RetrievalMode>('hybrid');
   const [algorithm, setAlgorithm] = useState<AlgorithmId>(initialUrlState.algo);
   const [paramValue, setParamValue] = useState<number>(initialUrlState.param);
   const [queryExpression, setQueryExpression] = useState<string>(initialUrlState.q);
@@ -92,7 +94,7 @@ export function App(): React.ReactElement {
   );
 
   // Filter Lab state
-  const [filterClusterId, setFilterClusterId] = useState<number>(3);
+  const [filterClusterId, setFilterClusterId] = useState<number>(4);
   const [filterStrategy, setFilterStrategy] = useState<FilterStrategy>('inline_acorn');
   const [filterEf, setFilterEf] = useState<number>(36);
 
@@ -101,7 +103,15 @@ export function App(): React.ReactElement {
   const [vamanaPass, setVamanaPass] = useState<1 | 2>(2);
   const [hnswBuildStageIndex, setHnswBuildStageIndex] = useState<number>(5);
 
-  // Hydrate /data/dataset-3d.json, /data/benchmarks.json, and WASM module if present
+  // Act 4 & 5 Enterprise Workload + Blueprint state
+  const [workload, setWorkload] = useState<EnterpriseWorkload>(DEFAULT_WORKLOAD);
+  const [loadedBlueprintBanner, setLoadedBlueprintBanner] = useState<{
+    title: string;
+    query: string;
+    algoLabel: string;
+  } | null>(null);
+
+  // Hydrate /data/arxiv-3d.json, /data/benchmarks.json, /data/arxiv_1600.vbin, /data/glove100_vocab_sq8.bin, and WASM v3
   useEffect(() => {
     let active = true;
     engineRef.current!.init().then((res) => {
@@ -158,9 +168,27 @@ export function App(): React.ReactElement {
     return idx >= 0 ? idx : null;
   }, [dataset.labels, queryExpression]);
 
-  const semanticResult = useMemo(() => {
-    return engineRef.current!.searchExpression(queryExpression, algorithm, paramValue, 10);
-  }, [dataset, engineMode, queryExpression, algorithm, paramValue]);
+  const hybridResult = useMemo(() => {
+    return engineRef.current!.searchHybrid(
+      queryExpression,
+      algorithm,
+      paramValue,
+      retrievalMode,
+      mode === 'filter_lab' ? filterClusterId : null,
+      filterStrategy,
+      10
+    );
+  }, [
+    dataset,
+    engineMode,
+    queryExpression,
+    algorithm,
+    paramValue,
+    retrievalMode,
+    mode,
+    filterClusterId,
+    filterStrategy,
+  ]);
 
   const raceData = useMemo(() => {
     if (mode !== 'race') return null;
@@ -169,14 +197,26 @@ export function App(): React.ReactElement {
 
   const filterData = useMemo(() => {
     if (mode !== 'filter_lab') return null;
-    const clampedCluster = Math.max(0, Math.min(Math.max(0, clusterNames.length - 1), filterClusterId));
+    const clampedCluster = Math.max(
+      0,
+      Math.min(Math.max(0, clusterNames.length - 1), filterClusterId)
+    );
     return engineRef.current!.runFilterComparison(
       queryId ?? queryExpression,
       clampedCluster,
       filterEf,
       10
     );
-  }, [mode, dataset, engineMode, queryId, queryExpression, filterClusterId, filterEf, clusterNames.length]);
+  }, [
+    mode,
+    dataset,
+    engineMode,
+    queryId,
+    queryExpression,
+    filterClusterId,
+    filterEf,
+    clusterNames.length,
+  ]);
 
   const activeTrace = useMemo(() => {
     if (mode === 'filter_lab' && filterData) {
@@ -187,14 +227,14 @@ export function App(): React.ReactElement {
     if (mode === 'race' && raceData) {
       return raceData.race.hnsw;
     }
-    return semanticResult.trace;
-  }, [mode, filterData, filterStrategy, raceData, semanticResult]);
+    return hybridResult.trace;
+  }, [mode, filterData, filterStrategy, raceData, hybridResult]);
 
   const activeQueryCoord = useMemo<[number, number, number]>(() => {
     if (mode === 'race' && raceData) return raceData.queryCoord;
     if (mode === 'filter_lab' && filterData) return filterData.queryCoord;
-    return semanticResult.query_coord3d;
-  }, [mode, raceData, filterData, semanticResult.query_coord3d]);
+    return hybridResult.query_coord3d;
+  }, [mode, raceData, filterData, hybridResult.query_coord3d]);
 
   const maxActiveSteps = useMemo(() => {
     if (mode === 'race' && raceData) {
@@ -212,9 +252,7 @@ export function App(): React.ReactElement {
     Math.max(0, maxActiveSteps - 1)
   );
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [focusTrigger, setFocusTrigger] = useState<{ id: number; seq: number } | null>(
-    null
-  );
+  const [focusTrigger, setFocusTrigger] = useState<{ id: number; seq: number } | null>(null);
 
   useEffect(() => {
     const maxIdx = Math.max(0, maxActiveSteps - 1);
@@ -388,7 +426,7 @@ export function App(): React.ReactElement {
     setDataset(baseDs);
     setIsCustomByo(false);
     setByoError(null);
-    setQueryExpression('king - man + woman');
+    setQueryExpression('FlashAttention GPU memory bandwidth');
     setMode('explore');
   }, []);
 
@@ -410,43 +448,86 @@ export function App(): React.ReactElement {
     return true;
   }, [mode, algorithm, queryExpression, paramValue]);
 
+  const handleSelectBlueprint = useCallback(
+    (bp: {
+      id: string;
+      title: string;
+      workload: EnterpriseWorkload;
+      sampleQuery: string;
+      recommendedMode: 'explore' | 'race' | 'filter_lab' | 'build_lab';
+      recommendedAlgo: AlgorithmId;
+      filterCategory?: number;
+    }) => {
+      hasUserInteractedRef.current = true;
+      setWorkload({ ...bp.workload, activeBlueprintId: bp.id });
+      setMode(bp.recommendedMode);
+      setAlgorithm(bp.recommendedAlgo);
+      setParamValue(ALGORITHM_CONFIGS[bp.recommendedAlgo].defaultParam);
+      setQueryExpression(bp.sampleQuery);
+      if (bp.filterCategory !== undefined) {
+        setFilterClusterId(bp.filterCategory);
+      }
+      setLoadedBlueprintBanner({
+        title: bp.title,
+        query: bp.sampleQuery,
+        algoLabel: ALGORITHM_CONFIGS[bp.recommendedAlgo].label,
+      });
+      triggerSingleTraceRun();
+      scrollToSection('lab');
+    },
+    [triggerSingleTraceRun]
+  );
+
+  const paperCount = dataset.papers?.length ?? dataset.count;
+  const retrievalBadge =
+    retrievalMode === 'hybrid'
+      ? 'BM25 + Dense RRF'
+      : retrievalMode === 'dense'
+      ? 'Dense Semantic'
+      : 'BM25 Lexical';
+
   return (
-    <div
-      className={`min-h-screen bg-[#090B10] text-slate-100 ${
-        shouldRevealIntro ? 'va-hero-reveal' : ''
-      }`}
-    >
-      {/* Top Instrument Navigation Bar */}
-      <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-[#090B10]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
+    <div className="min-h-screen bg-[#07090E] text-slate-100">
+      {/* ACT 1: WebGL Liquid Cursor Reveal Hero (zero clutter above the fold) */}
+      <LiquidRevealHero
+        paperCount={paperCount}
+        vocabCount={vocabCount}
+        engineMode={engineMode === 'wasm' ? 'wasm' : 'fallback'}
+        onLaunchResearch={() => scrollToSection('lab')}
+        onLaunchSimulator={() => scrollToSection('simulator')}
+      />
+
+      {/* Subtle Sticky Navigation Bar positioned cleanly below Act 1 */}
+      <header className="sticky top-0 z-40 border-y border-slate-800/80 bg-[#07090E]/92 backdrop-blur-md">
+        <div className="mx-auto flex h-13 max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
           <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-cyan-400/40 bg-cyan-500/15 text-cyan-400">
-              <Compass className="h-4 w-4" />
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-cyan-400/40 bg-cyan-500/15 text-cyan-400">
+              <Compass className="h-3.5 w-3.5" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-semibold tracking-tight text-slate-100">
-                  Vector Atlas
-                </span>
-                <span className="hidden rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 sm:inline-block">
-                  v2 Lab
-                </span>
-                <span className="hidden rounded border border-slate-700/70 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 md:inline-block">
-                  {dataset.count.toLocaleString()} vecs · {dataset.dim}d · {dataset.metric}
-                </span>
-              </div>
-            </div>
+            <span className="text-sm font-semibold tracking-tight text-slate-100">
+              Vector Atlas
+            </span>
+            <span className="hidden rounded border border-slate-800 bg-[#0C1018] px-2 py-0.5 font-mono text-[10px] text-slate-400 md:inline-block">
+              {paperCount.toLocaleString()} {dataset.papers ? 'ArXiv Papers' : 'Vectors'} ·{' '}
+              {dataset.dim}d
+            </span>
           </div>
 
           <nav className="flex items-center gap-4 text-xs font-medium text-slate-300">
-            <a href="#explorer" className="hidden transition hover:text-cyan-300 sm:inline">
-              3D Lab
+            <a href="#story" className="hidden transition hover:text-cyan-300 sm:inline">
+              Story
             </a>
-            <a href="#benchmarks" className="transition hover:text-cyan-300">
-              Recall vs QPS
+            <a href="#lab" className="transition hover:text-cyan-300">
+              3D Engine
             </a>
-            <a href="#architecture" className="hidden transition hover:text-cyan-300 sm:inline">
-              Architecture
+            <a href="#papers" className="hidden transition hover:text-cyan-300 md:inline">
+              Papers
+            </a>
+            <a href="#simulator" className="transition hover:text-cyan-300">
+              Cost Simulator
+            </a>
+            <a href="#blueprints" className="hidden transition hover:text-cyan-300 sm:inline">
+              Blueprints
             </a>
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] ${
@@ -462,121 +543,258 @@ export function App(): React.ReactElement {
                 ? 'BYO PCA'
                 : engineMode === 'wasm'
                 ? 'Rust WASM · SIMD128'
-                : 'TS Engine'}
+                : 'TS Fallback'}
             </span>
-            {vocabCount > 0 && !isCustomByo && (
-              <span className="hidden rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 font-mono text-[10px] text-cyan-300 xl:inline-block">
-                {vocabCount.toLocaleString()}-word Vocab
-              </span>
-            )}
           </nav>
         </div>
       </header>
 
-      <main id="explorer">
-        {/* 5-Mode Switcher + Free-Text & Vector Arithmetic Query Bar */}
-        <QueryAndModeBar
-          mode={mode}
-          queryExpression={queryExpression}
-          matchedTokens={
-            mode === 'race' && raceData ? raceData.matchedTokens : semanticResult.matched_tokens
-          }
-          onChangeMode={handleChangeMode}
-          onSubmitExpression={handleSubmitExpression}
-          onCopyShareLink={handleCopyShareLink}
-        />
+      <main>
+        {/* ACT 2: Scroll-Scrubbed 3D Page Flythrough */}
+        <div id="story">
+          <ScrollFlythrough
+            benchmarks={benchmarks}
+            onJumpToMode={(nextMode) => {
+              handleChangeMode(nextMode);
+              scrollToSection('lab');
+            }}
+          />
+        </div>
 
-        {/* Hero Section: Full-Bleed 3D Interactive Vector Laboratory */}
-        <section className="relative h-[680px] w-full overflow-hidden border-b border-slate-800/80 lg:h-[calc(100vh-158px)] lg:min-h-[640px]">
-          <HnswExplorerCanvas
+        {/* ACT 3: Live ArXiv Paper Hybrid Search + 3D X-Ray Laboratory */}
+        <section id="lab" className="border-t border-slate-800/80 bg-[#07090E] pt-12">
+          <div className="mx-auto max-w-7xl px-4 pb-6 sm:px-6 lg:px-8">
+            <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-end">
+              <div>
+                <div className="inline-flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider text-cyan-400">
+                  <Layers className="h-3.5 w-3.5" />
+                  Act 3 · Live In-Browser Retrieval Engine
+                </div>
+                <h2 className="font-display mt-1.5 text-3xl tracking-tight text-slate-100 sm:text-4xl">
+                  Search {paperCount.toLocaleString()} real ArXiv papers inside the 3D manifold
+                </h2>
+                <p className="mt-1.5 max-w-2xl text-sm text-slate-400">
+                  Every keystroke runs directly in your browser using compiled Rust/WASM SIMD128
+                  vector indexes and a live BM25 inverted index—zero backend servers.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${
+                    engineMode === 'wasm'
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                      : 'border-cyan-500/35 bg-cyan-500/10 text-cyan-300'
+                  }`}
+                >
+                  <Cpu className="h-3 w-3" />
+                  {engineMode === 'wasm' ? 'Rust WASM · SIMD128' : 'TS Fallback Engine'}
+                </span>
+                <span className="rounded-full border border-slate-800 bg-[#0C1018] px-2.5 py-1 text-slate-300">
+                  {paperCount.toLocaleString()} ArXiv Papers
+                </span>
+                {vocabCount > 0 && (
+                  <span className="rounded-full border border-slate-800 bg-[#0C1018] px-2.5 py-1 text-cyan-300">
+                    {vocabCount.toLocaleString()}-word Vocab
+                  </span>
+                )}
+                <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-emerald-300">
+                  {retrievalBadge}
+                </span>
+              </div>
+            </div>
+
+            {loadedBlueprintBanner && (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cyan-500/35 bg-cyan-500/[0.07] px-4 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-cyan-300" />
+                  <span className="font-semibold text-cyan-200">
+                    Loaded Blueprint: {loadedBlueprintBanner.title}
+                  </span>
+                  <span className="text-slate-400">·</span>
+                  <span className="font-mono text-[11px] text-slate-300">
+                    {loadedBlueprintBanner.algoLabel} on &ldquo;{loadedBlueprintBanner.query}&rdquo;
+                  </span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => scrollToSection('simulator')}
+                    className="font-mono text-[11px] text-cyan-300 underline-offset-4 hover:underline"
+                  >
+                    Inspect AWS Cost Model →
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLoadedBlueprintBanner(null)}
+                    aria-label="Dismiss blueprint banner"
+                    className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 5-Mode Switcher + Hybrid/Dense/BM25 ArXiv Query Bar */}
+          <QueryAndModeBar
             mode={mode}
-            dataset={dataset}
-            topology={activeTopology}
-            trace={activeTrace}
-            algorithm={algorithm}
-            queryId={queryId}
-            queryCoord={activeQueryCoord}
-            currentStep={currentStep}
-            visibleLayers={visibleLayers}
-            voronoiCentroids={voronoiCentroids}
-            raceResult={raceData?.race ?? null}
-            raceStep={currentStep}
-            filterResult={
-              filterData
-                ? filterStrategy === 'naive_post_filter'
-                  ? filterData.comparison.naive
-                  : filterData.comparison.inline
-                : null
+            queryExpression={queryExpression}
+            matchedTokens={
+              mode === 'race' && raceData ? raceData.matchedTokens : hybridResult.matched_tokens
             }
-            buildLabKind={buildLabKind}
-            vamanaPass={vamanaPass}
-            vamanaPruneDiff={vamanaPruneDiff}
-            hnswBuildStage={hnswBuildStages[hnswBuildStageIndex] ?? null}
-            onSelectNode={handleSelectQueryNode}
-            focusNodeTrigger={focusTrigger}
+            unknownTokens={hybridResult.unknown_tokens}
+            retrievalMode={retrievalMode}
+            onChangeMode={handleChangeMode}
+            onChangeRetrievalMode={(rm) => {
+              hasUserInteractedRef.current = true;
+              setRetrievalMode(rm);
+              triggerSingleTraceRun();
+            }}
+            onSubmitExpression={handleSubmitExpression}
+            onCopyShareLink={handleCopyShareLink}
           />
 
-          {/* Mobile Control Toggle */}
-          <button
-            type="button"
-            onClick={() => setMobileControlsOpen((o) => !o)}
-            className="absolute left-3 top-3 z-30 inline-flex items-center gap-1.5 rounded-lg border border-slate-700/70 bg-[#10141E]/90 px-3 py-1.5 font-mono text-xs text-slate-200 backdrop-blur-md lg:hidden"
-          >
-            <Sliders className="h-3.5 w-3.5 text-cyan-400" />
-            {mobileControlsOpen ? 'Hide Controls' : 'Lab Controls'}
-          </button>
-
-          {/* Desktop Left Control Dock & Mobile Drawer */}
-          <div
-            className={`pointer-events-none absolute left-3 top-14 z-20 max-h-[calc(100%-150px)] overflow-y-auto lg:top-4 lg:block ${
-              mobileControlsOpen ? 'block w-[calc(100%-24px)] max-w-sm' : 'hidden'
-            }`}
-          >
-            <ControlDock
+          {/* Interactive 3D Vector Laboratory */}
+          <div className="relative h-[680px] w-full overflow-hidden border-b border-slate-800/80 lg:h-[calc(100vh-172px)] lg:min-h-[620px]">
+            <HnswExplorerCanvas
               mode={mode}
               dataset={dataset}
+              topology={activeTopology}
+              trace={activeTrace}
               algorithm={algorithm}
-              paramValue={paramValue}
               queryId={queryId}
+              queryCoord={activeQueryCoord}
+              currentStep={currentStep}
               visibleLayers={visibleLayers}
-              clusterNames={clusterNames}
-              filterClusterId={filterClusterId}
-              filterStrategy={filterStrategy}
-              filterEf={filterEf}
+              voronoiCentroids={voronoiCentroids}
+              raceResult={raceData?.race ?? null}
+              raceStep={currentStep}
+              filterResult={
+                filterData
+                  ? filterStrategy === 'naive_post_filter'
+                    ? filterData.comparison.naive
+                    : filterData.comparison.inline
+                  : null
+              }
               buildLabKind={buildLabKind}
               vamanaPass={vamanaPass}
               vamanaPruneDiff={vamanaPruneDiff}
-              hnswBuildStageIndex={hnswBuildStageIndex}
-              hnswBuildStages={hnswBuildStages}
-              isCustomByo={isCustomByo}
-              byoError={byoError}
-              onChangeAlgorithm={handleChangeAlgorithm}
-              onChangeParam={handleChangeParam}
-              onSelectQuery={handleSelectQueryNode}
-              onToggleLayer={handleToggleLayer}
-              onReplayRace={triggerSingleTraceRun}
-              onChangeFilterCluster={setFilterClusterId}
-              onChangeFilterStrategy={setFilterStrategy}
-              onChangeFilterEf={setFilterEf}
-              onChangeBuildLabKind={setBuildLabKind}
-              onChangeVamanaPass={setVamanaPass}
-              onChangeHnswBuildStage={setHnswBuildStageIndex}
-              onLoadByoText={handleLoadByoText}
-              onLoadSampleManifold={handleLoadSampleManifold}
-              onResetBaseDataset={handleResetBaseDataset}
+              hnswBuildStage={hnswBuildStages[hnswBuildStageIndex] ?? null}
+              onSelectNode={handleSelectQueryNode}
+              focusNodeTrigger={focusTrigger}
             />
+
+            {/* Mobile Control Toggle */}
+            <button
+              type="button"
+              onClick={() => setMobileControlsOpen((o) => !o)}
+              className="absolute left-3 top-3 z-30 inline-flex items-center gap-1.5 rounded-lg border border-slate-700/70 bg-[#0C1018]/90 px-3 py-1.5 font-mono text-xs text-slate-200 backdrop-blur-md lg:hidden"
+            >
+              <Sliders className="h-3.5 w-3.5 text-cyan-400" />
+              {mobileControlsOpen ? 'Hide Controls' : 'Lab Controls'}
+            </button>
+
+            {/* Desktop Left Control Dock & Mobile Drawer */}
+            <div
+              className={`pointer-events-none absolute left-3 top-14 z-20 max-h-[calc(100%-150px)] overflow-y-auto lg:top-4 lg:block ${
+                mobileControlsOpen ? 'block w-[calc(100%-24px)] max-w-sm' : 'hidden'
+              }`}
+            >
+              <ControlDock
+                mode={mode}
+                dataset={dataset}
+                algorithm={algorithm}
+                paramValue={paramValue}
+                queryId={queryId}
+                visibleLayers={visibleLayers}
+                clusterNames={clusterNames}
+                filterClusterId={filterClusterId}
+                filterStrategy={filterStrategy}
+                filterEf={filterEf}
+                buildLabKind={buildLabKind}
+                vamanaPass={vamanaPass}
+                vamanaPruneDiff={vamanaPruneDiff}
+                hnswBuildStageIndex={hnswBuildStageIndex}
+                hnswBuildStages={hnswBuildStages}
+                isCustomByo={isCustomByo}
+                byoError={byoError}
+                onChangeAlgorithm={handleChangeAlgorithm}
+                onChangeParam={handleChangeParam}
+                onSelectQuery={handleSelectQueryNode}
+                onToggleLayer={handleToggleLayer}
+                onReplayRace={triggerSingleTraceRun}
+                onChangeFilterCluster={setFilterClusterId}
+                onChangeFilterStrategy={setFilterStrategy}
+                onChangeFilterEf={setFilterEf}
+                onChangeBuildLabKind={setBuildLabKind}
+                onChangeVamanaPass={setVamanaPass}
+                onChangeHnswBuildStage={setHnswBuildStageIndex}
+                onLoadByoText={handleLoadByoText}
+                onLoadSampleManifold={handleLoadSampleManifold}
+                onResetBaseDataset={handleResetBaseDataset}
+              />
+            </div>
+
+            {/* Desktop Right Live Telemetry Strip / Scoreboard / Compare */}
+            <div className="pointer-events-none absolute right-3 top-4 z-20 hidden max-h-[calc(100%-135px)] overflow-y-auto lg:block">
+              <TelemetryStrip
+                mode={mode}
+                dataset={dataset}
+                algorithm={algorithm}
+                trace={activeTrace}
+                recallAt10={hybridResult.exact_recall_at_10}
+                currentStep={currentStep}
+                matchedTokens={hybridResult.matched_tokens}
+                retrievalMode={retrievalMode}
+                hybridResult={hybridResult}
+                raceResult={raceData?.race ?? null}
+                filterComparison={filterData?.comparison ?? null}
+                filterStrategy={filterStrategy}
+                buildLabKind={buildLabKind}
+                vamanaPass={vamanaPass}
+                vamanaPruneDiff={vamanaPruneDiff}
+                hnswBuildStage={hnswBuildStages[hnswBuildStageIndex]}
+                onFocusNode={handleFocusNode}
+                onSelectQuery={handleSelectQueryNode}
+              />
+            </div>
+
+            {/* Bottom Hop / Race / Build Timeline Scrubber */}
+            <div className="pointer-events-none absolute bottom-3 left-3 right-3 z-20">
+              <HopTimeline
+                mode={mode}
+                dataset={dataset}
+                trace={activeTrace}
+                currentStep={currentStep}
+                isPlaying={isPlaying}
+                raceResult={raceData?.race ?? null}
+                buildLabKind={buildLabKind}
+                vamanaPass={vamanaPass}
+                hnswBuildStageIndex={hnswBuildStageIndex}
+                hnswBuildStageCount={hnswBuildStages.length}
+                onStepChange={handleStepChange}
+                onTogglePlay={handleTogglePlay}
+                onReset={handleResetTimeline}
+                onChangeVamanaPass={setVamanaPass}
+                onChangeHnswBuildStage={setHnswBuildStageIndex}
+              />
+            </div>
           </div>
 
-          {/* Desktop Right Live Telemetry Strip / Scoreboard / Compare */}
-          <div className="pointer-events-none absolute right-3 top-4 z-20 hidden max-h-[calc(100%-135px)] overflow-y-auto lg:block">
+          {/* Mobile/Tablet Telemetry Strip */}
+          <div className="mx-auto max-w-7xl px-4 pt-6 lg:hidden">
             <TelemetryStrip
               mode={mode}
               dataset={dataset}
               algorithm={algorithm}
               trace={activeTrace}
-              recallAt10={semanticResult.exact_recall_at_10}
+              recallAt10={hybridResult.exact_recall_at_10}
               currentStep={currentStep}
-              matchedTokens={semanticResult.matched_tokens}
+              matchedTokens={hybridResult.matched_tokens}
+              retrievalMode={retrievalMode}
+              hybridResult={hybridResult}
               raceResult={raceData?.race ?? null}
               filterComparison={filterData?.comparison ?? null}
               filterStrategy={filterStrategy}
@@ -589,61 +807,48 @@ export function App(): React.ReactElement {
             />
           </div>
 
-          {/* Bottom Hop / Race / Build Timeline Scrubber */}
-          <div className="pointer-events-none absolute bottom-3 left-3 right-3 z-20">
-            <HopTimeline
-              mode={mode}
-              dataset={dataset}
-              trace={activeTrace}
-              currentStep={currentStep}
-              isPlaying={isPlaying}
-              raceResult={raceData?.race ?? null}
-              buildLabKind={buildLabKind}
-              vamanaPass={vamanaPass}
-              hnswBuildStageIndex={hnswBuildStageIndex}
-              hnswBuildStageCount={hnswBuildStages.length}
-              onStepChange={handleStepChange}
-              onTogglePlay={handleTogglePlay}
-              onReset={handleResetTimeline}
-              onChangeVamanaPass={setVamanaPass}
-              onChangeHnswBuildStage={setHnswBuildStageIndex}
+          {/* Retrieved ArXiv Research Paper Cards */}
+          <div id="papers" className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
+            <PaperResultsPanel
+              papers={dataset.papers}
+              hits={hybridResult.hits}
+              labels={dataset.labels}
+              clusters={dataset.clusters}
+              retrievalMode={retrievalMode}
+              selectedNodeId={queryId}
+              matchedTokens={hybridResult.matched_tokens}
+              onSelectPaper={handleSelectQueryNode}
+              onFocusPaper={handleFocusNode}
             />
           </div>
         </section>
 
-        {/* Mobile/Tablet Telemetry Strip */}
-        <section className="mx-auto max-w-7xl px-4 pt-6 lg:hidden">
-          <TelemetryStrip
-            mode={mode}
-            dataset={dataset}
-            algorithm={algorithm}
-            trace={activeTrace}
-            recallAt10={semanticResult.exact_recall_at_10}
-            currentStep={currentStep}
-            matchedTokens={semanticResult.matched_tokens}
-            raceResult={raceData?.race ?? null}
-            filterComparison={filterData?.comparison ?? null}
-            filterStrategy={filterStrategy}
-            buildLabKind={buildLabKind}
-            vamanaPass={vamanaPass}
-            vamanaPruneDiff={vamanaPruneDiff}
-            hnswBuildStage={hnswBuildStages[hnswBuildStageIndex]}
-            onFocusNode={handleFocusNode}
-            onSelectQuery={handleSelectQueryNode}
+        {/* ACT 4: Enterprise Scale, SLA & Cloud Cost Flight Simulator + Benchmarks */}
+        <section id="simulator" className="border-t border-slate-800/80 bg-[#07090E]">
+          <EnterpriseSimulator
+            benchmarks={benchmarks}
+            workload={workload}
+            onWorkloadChange={setWorkload}
+            paretoSlot={<ParetoChart benchmarks={benchmarks} />}
           />
+          <MemoryAndArchitecture benchmarks={benchmarks} />
         </section>
 
-        {/* Section 2: Interactive 6-Algorithm Recall@10 vs. QPS Pareto Frontier */}
-        <ParetoChart benchmarks={benchmarks} />
-
-        {/* Section 3: Memory Footprint, Build Time & Architecture Breakdown */}
-        <MemoryAndArchitecture benchmarks={benchmarks} />
+        {/* ACT 5: 3D Cylinder Carousel of Enterprise Production Blueprints */}
+        <section id="blueprints" className="border-t border-slate-800/80 bg-[#07090E]">
+          <BlueprintCylinder
+            activeBlueprintId={workload.activeBlueprintId}
+            onSelectBlueprint={handleSelectBlueprint}
+          />
+        </section>
       </main>
 
-      <footer className="border-t border-slate-800/80 bg-[#07090D] py-6">
+      <footer className="border-t border-slate-800/80 bg-[#07090E] py-8">
         <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-2 px-4 font-mono text-xs text-slate-500 sm:flex-row sm:px-6 lg:px-8">
-          <span>Vector Atlas v2 · HNSW / Vamana / IVF-PQ / SQ8 / Binary 1-Bit / SIMD Exact</span>
-          <span>Dataset: {dataset.name}</span>
+          <span>
+            Vector Atlas · Rust/WASM SIMD128 · BM25 + HNSW / Vamana / IVF-PQ / SQ8 / Binary 1-Bit
+          </span>
+          <span>Corpus: {dataset.name}</span>
         </div>
       </footer>
     </div>

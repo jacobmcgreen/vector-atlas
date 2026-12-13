@@ -38,6 +38,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ann-hybrid"
+version = "0.1.0"
+dependencies = [
+ "ann-core",
+ "serde",
+]
+
+[[package]]
 name = "ann-ivfpq"
 version = "0.1.0"
 dependencies = [
@@ -74,6 +82,7 @@ version = "0.1.0"
 dependencies = [
  "ann-core",
  "ann-hnsw",
+ "ann-hybrid",
  "ann-ivfpq",
  "ann-quant",
  "ann-vamana",

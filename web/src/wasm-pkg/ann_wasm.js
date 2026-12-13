@@ -16,6 +16,14 @@ export class VectorAtlasEngine {
         wasm.__wbg_vectoratlasengine_free(ptr, 0);
     }
     /**
+     * Approximate heap memory in bytes used by the BM25 inverted index (`0` if not loaded).
+     * @returns {number}
+     */
+    bm25_memory_bytes() {
+        const ret = wasm.vectoratlasengine_bm25_memory_bytes(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * Number of vectors loaded in the dataset.
      * @returns {number}
      */
@@ -89,6 +97,14 @@ export class VectorAtlasEngine {
         return v1;
     }
     /**
+     * Returns `true` if document texts & BM25 index are loaded.
+     * @returns {boolean}
+     */
+    has_documents() {
+        const ret = wasm.vectoratlasengine_has_documents(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * Returns `true` if a `VocabSq8` table is currently loaded.
      * @returns {boolean}
      */
@@ -117,6 +133,20 @@ export class VectorAtlasEngine {
             throw takeFromExternrefTable0(ret[1]);
         }
         return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Loads JSON-encoded document texts (`[{ title, abstract_text }]`) and builds the BM25 index.
+     * @param {string} docs_json
+     * @returns {number}
+     */
+    load_documents(docs_json) {
+        const ptr0 = passStringToWasm0(docs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.vectoratlasengine_load_documents(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
     }
     /**
      * Loads a `VQB1` Int8 vocabulary binary and optional JSON-encoded `PcaProjection`.
@@ -393,6 +423,48 @@ export class VectorAtlasEngine {
             throw e;
         }
         const ret = wasm.vectoratlasengine_search_filtered_post_vec(this.__wbg_ptr, ptr0, len0, val3, val4, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Hybrid search combining `VocabSq8` dense vector ANN retrieval, `Bm25Index` lexical search,
+     * Reciprocal Rank Fusion (`rrf_fuse`), optional predicate filtering (`allowed`, `filter_strategy`),
+     * and grounded abstract snippet highlighting.
+     * @param {string} query_text
+     * @param {string} algorithm
+     * @param {number} k
+     * @param {number} param
+     * @param {string} retrieval_mode
+     * @param {Uint8Array | number[] | null} [allowed]
+     * @param {string | null} [filter_strategy]
+     * @returns {any}
+     */
+    search_hybrid(query_text, algorithm, k, param, retrieval_mode, allowed, filter_strategy) {
+        const val6 = +k;
+        const val7 = +param;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
+        try {
+            ptr0 = passStringToWasm0(query_text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(algorithm, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(retrieval_mode, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = isLikeNone(allowed) ? 0 : passArray8ToWasm0(allowed, wasm.__wbindgen_malloc);
+            len3 = WASM_VECTOR_LEN;
+            ptr4 = isLikeNone(filter_strategy) ? 0 : passStringToWasm0(filter_strategy, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len4 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.vectoratlasengine_search_hybrid(this.__wbg_ptr, ptr0, len0, ptr1, len1, val6, val7, ptr2, len2, ptr3, len3, ptr4, len4);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }

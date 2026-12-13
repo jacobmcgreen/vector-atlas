@@ -48,7 +48,7 @@ export const HopTimeline: React.FC<HopTimelineProps> = ({
     return (
       <div
         aria-label="Graph Build Stage Scrubber"
-        className="pointer-events-auto mx-auto w-full max-w-2xl rounded-xl border border-slate-700/45 bg-[#10141E]/90 px-4 py-2.5 shadow-2xl backdrop-blur-md"
+        className="pointer-events-auto mx-auto w-full max-w-2xl rounded-xl border border-slate-800/80 bg-[#0C1018]/92 px-4 py-2.5 shadow-2xl backdrop-blur-md"
       >
         {buildLabKind === 'vamana' ? (
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -123,7 +123,7 @@ export const HopTimeline: React.FC<HopTimelineProps> = ({
   return (
     <div
       aria-label="Hop Timeline Scrubber"
-      className="pointer-events-auto mx-auto w-full max-w-3xl rounded-xl border border-slate-700/45 bg-[#10141E]/90 px-3.5 py-2.5 shadow-2xl backdrop-blur-md"
+      className="pointer-events-auto mx-auto w-full max-w-3xl rounded-xl border border-slate-800/80 bg-[#0C1018]/92 px-3.5 py-2.5 shadow-2xl backdrop-blur-md"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         {/* Playback controls */}
@@ -200,7 +200,7 @@ export const HopTimeline: React.FC<HopTimelineProps> = ({
               {meta.label}
             </span>
             <span className="text-slate-300">L{step.layer}</span>
-            <span className="text-slate-100">"{targetLabel}"</span>
+            <span className="max-w-[220px] truncate text-slate-100">"{targetLabel}"</span>
             <span className="text-slate-400 tabular-nums">
               d={step.distance.toFixed(3)}
             </span>

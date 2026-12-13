@@ -80,7 +80,7 @@ export const MemoryAndArchitecture: React.FC<MemoryAndArchitectureProps> = ({
       </div>
 
       {/* Memory & Build Time Table */}
-      <div className="overflow-hidden rounded-xl border border-slate-800 bg-[#0D111A]">
+      <div className="overflow-hidden rounded-xl border border-slate-800/80 bg-[#0C1018]">
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left">
             <thead>
@@ -170,7 +170,7 @@ export const MemoryAndArchitecture: React.FC<MemoryAndArchitectureProps> = ({
           return (
             <article
               key={alg}
-              className="rounded-xl border border-slate-800 bg-[#0D111A] p-5"
+              className="rounded-xl border border-slate-800/80 bg-[#0C1018] p-5"
             >
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2.5">

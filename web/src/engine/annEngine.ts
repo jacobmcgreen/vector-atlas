@@ -5,10 +5,14 @@ import {
   type Dataset3D,
   type EngineMode,
   type FilterComparisonResult,
+  type FilterStrategy,
   type FilterTraceResult,
   type GraphTopology,
   type HnswBuildStage,
+  type HybridSearchHit,
+  type HybridSearchResult,
   type RaceResult,
+  type RetrievalMode,
   type SearchResult,
   type SearchTrace,
   type SemanticQueryResult,
@@ -24,6 +28,70 @@ import {
   getFallbackDataset,
 } from './fallbackData';
 
+const STOP_WORDS = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'for', 'from',
+  'has', 'have', 'in', 'into', 'is', 'it', 'its', 'of', 'on', 'or', 'our',
+  'that', 'the', 'their', 'this', 'to', 'using', 'via', 'we', 'with',
+]);
+
+function tokenizeText(text: string): string[] {
+  const raw = text.toLowerCase().match(/[a-z0-9]+/g);
+  if (!raw) return [];
+  const out: string[] = [];
+  for (const tok of raw) {
+    if (tok.length < 2 || STOP_WORDS.has(tok)) continue;
+    out.push(tok);
+  }
+  return out;
+}
+
+function extractGroundedSnippet(
+  abstractText: string,
+  title: string,
+  queryTerms: string[]
+): { snippet: string; matched_terms: string[] } {
+  const cleanAbs = abstractText.trim();
+  const terms = Array.from(new Set(queryTerms.filter((t) => t.length >= 2)));
+  const combinedLower = `${title} ${cleanAbs}`.toLowerCase();
+  const matchedTerms = terms.filter((t) => combinedLower.includes(t));
+
+  if (!cleanAbs) {
+    return { snippet: title, matched_terms: matchedTerms };
+  }
+
+  const rawSentences = cleanAbs.match(/[^.!?]+[.!?]*/g) ?? [cleanAbs];
+  const sentences = rawSentences.map((s) => s.trim()).filter(Boolean);
+  if (sentences.length === 0) {
+    return { snippet: cleanAbs.slice(0, 240), matched_terms: matchedTerms };
+  }
+
+  let bestIdx = 0;
+  let bestScore = -1;
+  for (let i = 0; i < sentences.length; i++) {
+    const sLower = sentences[i].toLowerCase();
+    let score = 0;
+    for (const term of terms) {
+      if (sLower.includes(term)) {
+        score += 3;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+
+  let snippet = sentences[bestIdx];
+  if (snippet.length < 110 && bestIdx + 1 < sentences.length) {
+    snippet = `${snippet} ${sentences[bestIdx + 1]}`;
+  }
+  if (snippet.length > 260) {
+    snippet = `${snippet.slice(0, 257).trimEnd()}...`;
+  }
+
+  return { snippet, matched_terms: matchedTerms };
+}
+
 interface VectorAtlasWasmInstance {
   count(): number;
   dim(): number;
@@ -33,6 +101,16 @@ interface VectorAtlasWasmInstance {
   set_pca?(pcaJson: string): void;
   voronoi_centroids?(): VoronoiCentroid[];
   index_stats?(): unknown[];
+  load_documents?(docsJson: string): number;
+  search_hybrid?(
+    queryText: string,
+    algorithm: string,
+    k: number,
+    param: number,
+    retrievalMode: string,
+    allowed?: Uint8Array | number[] | null,
+    filterStrategy?: string | null
+  ): HybridSearchResult;
   search_id_with_trace(algorithm: string, queryId: number, k: number, param: number): SearchTrace;
   search_with_trace?(algorithm: string, query: Float32Array | number[], k: number, param: number): SearchTrace;
   search_expression?(
@@ -114,9 +192,14 @@ export class AnnEngineAdapter {
   private wasmEngine: VectorAtlasWasmInstance | null = null;
   private vocabLoaded = false;
   private vocabCount = 0;
+  private documentsLoaded = false;
   private topologyCache = new Map<string, GraphTopology>();
   private adjacencyByLayer: Map<number, number[]>[];
   private labelIndex = new Map<string, number>();
+  private bm25Postings = new Map<string, { id: number; tf: number }[]>();
+  private bm25DocLengths: number[] = [];
+  private bm25AvgDocLen = 1;
+  private bm25Idf = new Map<string, number>();
   private clusterCentroids: {
     clusterId: number;
     center: [number, number, number];
@@ -135,7 +218,7 @@ export class AnnEngineAdapter {
   }
 
   private rebuildStructures(): void {
-    const { topology, count, coords3d, clusters, labels } = this.dataset;
+    const { topology, count, coords3d, clusters, labels, papers } = this.dataset;
     this.topologyCache.set('hnsw', topology);
 
     this.labelIndex.clear();
@@ -144,6 +227,48 @@ export class AnnEngineAdapter {
       if (!this.labelIndex.has(key)) {
         this.labelIndex.set(key, i);
       }
+    }
+
+    // Build lightweight BM25 inverted index for TS fallback & BYO datasets
+    this.bm25Postings.clear();
+    this.bm25Idf.clear();
+    this.bm25DocLengths = new Array<number>(count).fill(0);
+    let totalDocLen = 0;
+
+    for (let i = 0; i < count; i++) {
+      const titleText = papers?.[i]?.title ?? labels[i] ?? '';
+      const absText = papers?.[i]?.abstract_text ?? '';
+      const titleTokens = tokenizeText(titleText);
+      const absTokens = tokenizeText(absText);
+      const tfMap = new Map<string, number>();
+
+      // Title weighted 2x matching crates/ann-hybrid
+      for (const tok of titleTokens) {
+        tfMap.set(tok, (tfMap.get(tok) ?? 0) + 2);
+      }
+      for (const tok of absTokens) {
+        tfMap.set(tok, (tfMap.get(tok) ?? 0) + 1);
+      }
+
+      const docLen = titleTokens.length * 2 + absTokens.length;
+      this.bm25DocLengths[i] = docLen;
+      totalDocLen += docLen;
+
+      for (const [tok, tf] of tfMap.entries()) {
+        let list = this.bm25Postings.get(tok);
+        if (!list) {
+          list = [];
+          this.bm25Postings.set(tok, list);
+        }
+        list.push({ id: i, tf });
+      }
+    }
+
+    this.bm25AvgDocLen = Math.max(1, totalDocLen / Math.max(1, count));
+    for (const [tok, postings] of this.bm25Postings.entries()) {
+      const df = postings.length;
+      const idf = Math.log(1 + (count - df + 0.5) / (df + 0.5));
+      this.bm25Idf.set(tok, idf);
     }
 
     this.adjacencyByLayer = topology.layer_edges.map((edges) => {
@@ -224,9 +349,36 @@ export class AnnEngineAdapter {
       });
   }
 
+  private async fetchBinarySafe(url: string, minBytes = 8): Promise<Uint8Array | null> {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const ct = res.headers.get('content-type') ?? '';
+      if (ct.includes('text/html')) return null;
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength <= minBytes) return null;
+      return new Uint8Array(buf);
+    } catch {
+      return null;
+    }
+  }
+
+  private async fetchJsonSafe(url: string): Promise<unknown | null> {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const ct = res.headers.get('content-type') ?? '';
+      if (ct.includes('text/html')) return null;
+      return (await res.json()) as unknown;
+    } catch {
+      return null;
+    }
+  }
+
   /**
-   * Loads /data/dataset-3d.json, /data/benchmarks.json, /data/glove100_2500.vbin (or v2),
-   * optional vocab bin, and the Rust WASM module from ../wasm-pkg/ann_wasm.js.
+   * Prefers v3 ArXiv assets (/data/arxiv-3d.json, /data/arxiv_1600.vbin) along with
+   * /data/benchmarks.json and /data/glove100_vocab_sq8.bin, falling back cleanly to
+   * v2 GloVe assets or deterministic fallback data when v3 assets are absent.
    */
   async init(): Promise<{ mode: EngineMode; datasetLoaded: boolean; benchmarksLoaded: boolean }> {
     let datasetLoaded = false;
@@ -235,85 +387,45 @@ export class AnnEngineAdapter {
     let vocabBytes: Uint8Array | null = null;
 
     if (typeof fetch === 'function') {
-      const [dsRes, bmRes, vbin3kRes, vocabRes] = await Promise.allSettled([
-        fetch('/data/dataset-3d.json'),
-        fetch('/data/benchmarks.json'),
-        fetch('/data/glove100_3000.vbin'),
-        fetch('/data/glove100_vocab_sq8.bin'),
+      const [arxivJsonRes, bmJsonRes, arxivVbinRes, vocabBinRes] = await Promise.allSettled([
+        this.fetchJsonSafe('/data/arxiv-3d.json'),
+        this.fetchJsonSafe('/data/benchmarks.json'),
+        this.fetchBinarySafe('/data/arxiv_1600.vbin', 8),
+        this.fetchBinarySafe('/data/glove100_vocab_sq8.bin', 16),
       ]);
 
-      if (dsRes.status === 'fulfilled' && dsRes.value.ok) {
-        try {
-          const json: unknown = await dsRes.value.json();
-          if (isValidDataset3D(json)) {
-            this.dataset = json;
-            this.baseDataset = json;
-            this.topologyCache.clear();
-            this.rebuildStructures();
-            datasetLoaded = true;
-          }
-        } catch {
-          // Keep fallback dataset
+      const primaryDs = arxivJsonRes.status === 'fulfilled' ? arxivJsonRes.value : null;
+      if (isValidDataset3D(primaryDs)) {
+        this.dataset = primaryDs;
+        this.baseDataset = primaryDs;
+        this.topologyCache.clear();
+        this.rebuildStructures();
+        datasetLoaded = true;
+      } else {
+        const legacyDs = await this.fetchJsonSafe('/data/dataset-3d.json');
+        if (isValidDataset3D(legacyDs)) {
+          this.dataset = legacyDs;
+          this.baseDataset = legacyDs;
+          this.topologyCache.clear();
+          this.rebuildStructures();
+          datasetLoaded = true;
         }
       }
 
-      if (bmRes.status === 'fulfilled' && bmRes.value.ok) {
-        try {
-          const json: unknown = await bmRes.value.json();
-          if (isValidBenchmarkSuite(json)) {
-            this.benchmarks = json;
-            benchmarksLoaded = true;
-          }
-        } catch {
-          // Keep fallback benchmarks
-        }
+      const bmJson = bmJsonRes.status === 'fulfilled' ? bmJsonRes.value : null;
+      if (isValidBenchmarkSuite(bmJson)) {
+        this.benchmarks = bmJson;
+        benchmarksLoaded = true;
       }
 
-      if (vbin3kRes.status === 'fulfilled' && vbin3kRes.value.ok) {
-        try {
-          const ct = vbin3kRes.value.headers.get('content-type') ?? '';
-          if (!ct.includes('text/html')) {
-            const buf = await vbin3kRes.value.arrayBuffer();
-            if (buf.byteLength > 8) {
-              vbinBytes = new Uint8Array(buf);
-            }
-          }
-        } catch {
-          vbinBytes = null;
-        }
-      }
-
-      // Sequential fallback only if /data/glove100_3000.vbin was unavailable/invalid
+      vbinBytes = arxivVbinRes.status === 'fulfilled' ? arxivVbinRes.value : null;
       if (!vbinBytes) {
-        try {
-          const fallbackRes = await fetch('/data/glove100_2500.vbin');
-          if (fallbackRes.ok) {
-            const ct = fallbackRes.headers.get('content-type') ?? '';
-            if (!ct.includes('text/html')) {
-              const buf = await fallbackRes.arrayBuffer();
-              if (buf.byteLength > 8) {
-                vbinBytes = new Uint8Array(buf);
-              }
-            }
-          }
-        } catch {
-          vbinBytes = null;
-        }
+        vbinBytes =
+          (await this.fetchBinarySafe('/data/glove100_3000.vbin', 8)) ??
+          (await this.fetchBinarySafe('/data/glove100_2500.vbin', 8));
       }
 
-      if (vocabRes.status === 'fulfilled' && vocabRes.value.ok) {
-        try {
-          const ct = vocabRes.value.headers.get('content-type') ?? '';
-          if (!ct.includes('text/html')) {
-            const buf = await vocabRes.value.arrayBuffer();
-            if (buf.byteLength > 16) {
-              vocabBytes = new Uint8Array(buf);
-            }
-          }
-        } catch {
-          vocabBytes = null;
-        }
-      }
+      vocabBytes = vocabBinRes.status === 'fulfilled' ? vocabBinRes.value : null;
     }
 
     const loaderKeys = Object.keys(wasmLoaders);
@@ -348,6 +460,23 @@ export class AnnEngineAdapter {
           }
 
           if (
+            Array.isArray(this.dataset.papers) &&
+            this.dataset.papers.length > 0 &&
+            typeof instance.load_documents === 'function'
+          ) {
+            try {
+              const docsPayload = this.dataset.papers.map((p) => ({
+                title: p.title,
+                abstract_text: p.abstract_text,
+              }));
+              const loadedDocs = instance.load_documents(JSON.stringify(docsPayload));
+              this.documentsLoaded = typeof loadedDocs === 'number' ? loadedDocs > 0 : true;
+            } catch {
+              this.documentsLoaded = false;
+            }
+          }
+
+          if (
             (!Array.isArray(this.dataset.voronoi) || this.dataset.voronoi.length === 0) &&
             typeof instance.voronoi_centroids === 'function'
           ) {
@@ -376,7 +505,7 @@ export class AnnEngineAdapter {
               this.topologyCache.set('vamana', vamanaTopo);
             }
           } catch {
-            // Keep dataset-3d.json topology
+            // Keep dataset-3d / arxiv-3d topology
           }
         }
       } catch {
@@ -420,6 +549,10 @@ export class AnnEngineAdapter {
 
   getVocabCount(): number {
     return this.vocabCount;
+  }
+
+  hasDocuments(): boolean {
+    return this.documentsLoaded || (this.dataset.papers?.length ?? 0) > 0;
   }
 
   getClusterNames(): string[] {
@@ -682,6 +815,299 @@ export class AnnEngineAdapter {
       trace,
       exact_recall_at_10,
     };
+  }
+
+  /**
+   * Hybrid Search (BM25 + Dense Vector + Reciprocal Rank Fusion + Grounded Snippets).
+   * Invokes Rust/WASM v3 `search_hybrid` when available; falls back cleanly to
+   * deterministic TypeScript BM25 (k1=1.5, b=0.75) + Dense ANN + RRF (k=60).
+   */
+  searchHybrid(
+    queryText: string,
+    algorithm: AlgorithmId,
+    paramValue: number,
+    retrievalMode: RetrievalMode = 'hybrid',
+    filterCategory?: number | null,
+    filterStrategy: FilterStrategy = 'inline_acorn',
+    k = 10
+  ): HybridSearchResult {
+    const cleanQuery = queryText.trim() || this.dataset.labels[0] || 'attention';
+    const hasFilter =
+      filterCategory !== undefined &&
+      filterCategory !== null &&
+      filterCategory >= 0 &&
+      filterCategory < Math.max(1, this.getClusterNames().length);
+
+    let allowedMask: Uint8Array | null = null;
+    if (hasFilter) {
+      allowedMask = new Uint8Array(this.dataset.count);
+      for (let i = 0; i < this.dataset.count; i++) {
+        if ((this.dataset.clusters[i] ?? 0) === filterCategory) {
+          allowedMask[i] = 1;
+        }
+      }
+    }
+
+    if (
+      this.canUseWasmForQuery() &&
+      this.vocabLoaded &&
+      this.documentsLoaded &&
+      typeof this.wasmEngine?.search_hybrid === 'function'
+    ) {
+      try {
+        const res = this.wasmEngine.search_hybrid(
+          cleanQuery,
+          algorithm,
+          k,
+          Math.max(1, Math.round(paramValue)),
+          retrievalMode,
+          allowedMask,
+          hasFilter ? (filterStrategy === 'naive_post_filter' ? 'post' : 'inline') : null
+        );
+        if (res && Array.isArray(res.hits) && res.trace) {
+          return res;
+        }
+      } catch {
+        // Fallback cleanly to deterministic TypeScript Hybrid engine
+      }
+    }
+
+    const t0 = performance.now();
+    const queryTerms = tokenizeText(cleanQuery);
+    const matchedQueryTokens = queryTerms.filter((t) => this.bm25Postings.has(t));
+    const unknownTokens = queryTerms.filter((t) => !this.bm25Postings.has(t));
+
+    // 1. Resolve 3D query coordinate (from direct label, paper centroid, or semantic hash)
+    const directId = this.findLabelId(cleanQuery);
+    let queryCoord: [number, number, number];
+    let exprMatchedTokens: string[];
+    if (directId !== null) {
+      queryCoord = [...this.dataset.coords3d[directId]] as [number, number, number];
+      exprMatchedTokens = matchedQueryTokens.length > 0 ? matchedQueryTokens : [cleanQuery];
+    } else {
+      const resolved = this.resolveExpressionCoord(cleanQuery);
+      queryCoord = resolved.coord;
+      exprMatchedTokens =
+        matchedQueryTokens.length > 0 ? matchedQueryTokens : resolved.matchedTokens;
+    }
+
+    // 2. Dense vector search (supports optional category filtering)
+    let denseTrace: SearchTrace;
+    let denseTruth: SearchResult[];
+    let groundTruthCount = this.dataset.count;
+
+    if (hasFilter && filterCategory !== null && filterCategory !== undefined) {
+      const cmp = this.runFilterComparison(cleanQuery, filterCategory, Math.max(k, paramValue), k);
+      const chosen =
+        filterStrategy === 'naive_post_filter' ? cmp.comparison.naive : cmp.comparison.inline;
+      denseTrace = chosen.trace;
+      groundTruthCount = chosen.matchingTotal;
+
+      const matchingIds: number[] = [];
+      for (let i = 0; i < this.dataset.count; i++) {
+        if ((this.dataset.clusters[i] ?? 0) === filterCategory) matchingIds.push(i);
+      }
+      denseTruth = matchingIds
+        .map((id) => ({ id, distance: round4(this.distanceToPoint(id, queryCoord)) }))
+        .sort((a, b) => a.distance - b.distance || a.id - b.id)
+        .slice(0, k);
+    } else {
+      denseTrace =
+        directId !== null
+          ? this.searchWithTrace(algorithm, directId, paramValue, k)
+          : this.searchCoordWithTrace(algorithm, queryCoord, paramValue, k);
+      denseTruth =
+        directId !== null
+          ? this.computeExactTopK(directId, k)
+          : this.computeExactTopKCoord(queryCoord, k);
+    }
+
+    // Build wider dense pool for RRF fusion when unfiltered
+    const densePool = hasFilter
+      ? denseTrace.results
+      : this.searchCoordWithTrace(
+          algorithm,
+          queryCoord,
+          Math.max(paramValue, k * 3),
+          Math.min(this.dataset.count, Math.max(k * 3, 30))
+        ).results;
+
+    const denseRankMap = new Map<number, { rank: number; distance: number }>();
+    densePool.forEach((res, idx) => {
+      if (!denseRankMap.has(res.id)) {
+        denseRankMap.set(res.id, { rank: idx + 1, distance: res.distance });
+      }
+    });
+
+    // 3. BM25 lexical search (k1 = 1.5, b = 0.75)
+    const bm25Ranked = this.runBm25Search(
+      queryTerms,
+      Math.max(k * 3, 30),
+      allowedMask
+    );
+    const bm25RankMap = new Map<number, { rank: number; score: number }>();
+    bm25Ranked.forEach((hit, idx) => {
+      bm25RankMap.set(hit.id, { rank: idx + 1, score: hit.score });
+    });
+
+    // 4. Combine via RetrievalMode ('hybrid' RRF / 'dense' / 'bm25')
+    const RRF_K = 60;
+    const candidateIds = new Set<number>();
+    if (retrievalMode === 'dense') {
+      for (const r of denseTrace.results.slice(0, k)) candidateIds.add(r.id);
+    } else if (retrievalMode === 'bm25') {
+      for (const b of bm25Ranked.slice(0, k)) candidateIds.add(b.id);
+    } else {
+      for (const r of densePool) candidateIds.add(r.id);
+      for (const b of bm25Ranked) candidateIds.add(b.id);
+    }
+
+    const hits: HybridSearchHit[] = [];
+    for (const id of candidateIds) {
+      const dInfo = denseRankMap.get(id) ?? null;
+      const bInfo = bm25RankMap.get(id) ?? null;
+
+      let rrfScore = 0;
+      if (retrievalMode === 'hybrid') {
+        if (dInfo) rrfScore += 1 / (RRF_K + dInfo.rank);
+        if (bInfo) rrfScore += 1 / (RRF_K + bInfo.rank);
+      } else if (retrievalMode === 'dense') {
+        rrfScore = dInfo ? 1 / (RRF_K + dInfo.rank) : 0;
+      } else {
+        rrfScore = bInfo ? 1 / (RRF_K + bInfo.rank) : 0;
+      }
+
+      const paper = this.dataset.papers?.[id];
+      const title = paper?.title ?? this.dataset.labels[id] ?? `Doc #${id}`;
+      const absText = paper?.abstract_text ?? '';
+      const { snippet, matched_terms } = extractGroundedSnippet(absText, title, queryTerms);
+
+      hits.push({
+        id,
+        rrf_score: Number(rrfScore.toFixed(6)),
+        dense_rank: dInfo ? dInfo.rank : null,
+        bm25_rank: bInfo ? bInfo.rank : null,
+        dense_distance: dInfo ? dInfo.distance : round4(this.distanceToPoint(id, queryCoord)),
+        bm25_score: bInfo ? Number(bInfo.score.toFixed(3)) : null,
+        snippet,
+        matched_terms,
+      });
+    }
+
+    hits.sort((a, b) => {
+      if (b.rrf_score !== a.rrf_score) return b.rrf_score - a.rrf_score;
+      const ad = a.dense_distance ?? 999;
+      const bd = b.dense_distance ?? 999;
+      return ad - bd || a.id - b.id;
+    });
+
+    const topHits = hits.slice(0, k);
+    const traceResults: SearchResult[] = topHits.map((h) => ({
+      id: h.id,
+      distance: h.dense_distance ?? round4(this.distanceToPoint(h.id, queryCoord)),
+    }));
+
+    let finalTrace: SearchTrace;
+    if (retrievalMode === 'bm25') {
+      const bm25ElapsedUs = Math.max(
+        28,
+        (performance.now() - t0) * 1000 + queryTerms.length * 14
+      );
+      const bm25Steps: TraceStep[] = [];
+      const anchor = topHits[0]?.id ?? 0;
+      if (topHits.length > 0) {
+        bm25Steps.push({
+          step: 0,
+          kind: 'enter',
+          layer: 0,
+          from_node: null,
+          to_node: anchor,
+          distance: traceResults[0]?.distance ?? 0,
+          best_distance: traceResults[0]?.distance ?? 0,
+          visited_count: bm25Ranked.length,
+        });
+        topHits.slice(0, 6).forEach((h, idx) => {
+          bm25Steps.push({
+            step: idx + 1,
+            kind: idx < 3 ? 'evaluate' : 'result',
+            layer: 0,
+            from_node: anchor,
+            to_node: h.id,
+            distance: traceResults[idx]?.distance ?? 0,
+            best_distance: traceResults[0]?.distance ?? 0,
+            visited_count: bm25Ranked.length,
+          });
+        });
+      }
+      finalTrace = {
+        algorithm: 'bm25',
+        param_label: `BM25 (k1=1.5, b=0.75)`,
+        distance_evals: bm25Ranked.length,
+        elapsed_us: Number(bm25ElapsedUs.toFixed(1)),
+        max_layer: 0,
+        entry_node: anchor,
+        steps: bm25Steps,
+        results: traceResults,
+      };
+    } else {
+      finalTrace = {
+        ...denseTrace,
+        param_label:
+          retrievalMode === 'hybrid'
+            ? `${denseTrace.param_label} + BM25 RRF`
+            : denseTrace.param_label,
+        results: traceResults,
+      };
+    }
+
+    const recallAt10 =
+      retrievalMode === 'bm25'
+        ? bm25Ranked.length > 0
+          ? 1
+          : 0
+        : this.computeRecall(traceResults, denseTruth, Math.min(k, Math.max(1, denseTruth.length)));
+
+    return {
+      query_coord3d: queryCoord,
+      matched_tokens: exprMatchedTokens,
+      unknown_tokens: unknownTokens,
+      retrieval_mode: retrievalMode,
+      trace: finalTrace,
+      exact_recall_at_10: recallAt10,
+      returned_count: topHits.length,
+      ground_truth_count: groundTruthCount,
+      hits: topHits,
+    };
+  }
+
+  private runBm25Search(
+    queryTerms: string[],
+    k: number,
+    allowedMask: Uint8Array | null
+  ): { id: number; score: number }[] {
+    if (queryTerms.length === 0) return [];
+    const k1 = 1.5;
+    const b = 0.75;
+    const scores = new Map<number, number>();
+    const uniqueTerms = Array.from(new Set(queryTerms));
+
+    for (const term of uniqueTerms) {
+      const idf = this.bm25Idf.get(term);
+      const postings = this.bm25Postings.get(term);
+      if (!idf || !postings) continue;
+
+      for (const { id, tf } of postings) {
+        if (allowedMask && allowedMask[id] === 0) continue;
+        const dl = this.bm25DocLengths[id] ?? 1;
+        const denom = tf + k1 * (1 - b + b * (dl / this.bm25AvgDocLen));
+        const termScore = idf * ((tf * (k1 + 1)) / Math.max(1e-6, denom));
+        scores.set(id, (scores.get(id) ?? 0) + termScore);
+      }
+    }
+
+    const ranked = Array.from(scores.entries()).map(([id, score]) => ({ id, score }));
+    ranked.sort((a, bItem) => bItem.score - a.score || a.id - bItem.id);
+    return ranked.slice(0, k);
   }
 
   /**
@@ -1209,6 +1635,40 @@ export class AnnEngineAdapter {
     coord: [number, number, number];
     matchedTokens: string[];
   } {
+    const hasArithmetic = /[+-]/.test(expr);
+
+    // For natural-language queries on ArXiv paper corpora, compute a BM25-weighted
+    // 3D centroid of top matching papers so IDF weights dominate over common words.
+    if (!hasArithmetic && Array.isArray(this.dataset.papers) && this.dataset.papers.length > 0) {
+      const queryTerms = tokenizeText(expr);
+      if (queryTerms.length > 0 && this.bm25Postings.size > 0) {
+        const bm25Top = this.runBm25Search(queryTerms, 5, null);
+        if (bm25Top.length > 0) {
+          let wx = 0;
+          let wy = 0;
+          let wz = 0;
+          let totalW = 0;
+          for (const hit of bm25Top) {
+            const w = Math.max(0.1, hit.score);
+            const c = this.dataset.coords3d[hit.id] ?? [0, 0, 0];
+            wx += c[0] * w;
+            wy += c[1] * w;
+            wz += c[2] * w;
+            totalW += w;
+          }
+          const matched = queryTerms.filter((t) => this.bm25Postings.has(t));
+          return {
+            coord: [
+              Number((wx / totalW).toFixed(4)),
+              Number((wy / totalW).toFixed(4)),
+              Number((wz / totalW).toFixed(4)),
+            ],
+            matchedTokens: matched.length > 0 ? matched : [queryTerms[0]],
+          };
+        }
+      }
+    }
+
     // Tokenize arithmetic expressions: "king - man + woman" or free-text phrases
     const normalized = expr
       .toLowerCase()
@@ -1253,6 +1713,7 @@ export class AnnEngineAdapter {
     const matchedTokens: string[] = [];
 
     for (const { term, sign } of expandedTerms) {
+      if (!hasArithmetic && STOP_WORDS.has(term)) continue;
       const id = this.findFuzzyLabelId(term);
       if (id !== null) {
         const [x, y, z] = this.dataset.coords3d[id];

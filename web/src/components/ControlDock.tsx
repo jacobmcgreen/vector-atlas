@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   ALGORITHM_CONFIGS,
   ALGORITHM_ORDER,
+  ARXIV_CATEGORY_META,
   type AlgorithmId,
   type Dataset3D,
   type ExplorerMode,
@@ -12,15 +13,15 @@ import {
 import { CLUSTER_CATALOG } from '../engine/fallbackData';
 import type { SampleManifoldKind } from '../utils/byoParser';
 import {
+  Filter,
+  GitBranch,
+  Layers,
+  RotateCcw,
   Search,
   Shuffle,
   SlidersHorizontal,
-  Layers,
-  Zap,
-  Filter,
-  GitBranch,
   Upload,
-  RotateCcw,
+  Zap,
 } from 'lucide-react';
 
 interface ControlDockProps {
@@ -55,6 +56,23 @@ interface ControlDockProps {
   onLoadByoText: (rawText: string, name?: string) => void;
   onLoadSampleManifold: (kind: SampleManifoldKind) => void;
   onResetBaseDataset: () => void;
+}
+
+const PARAM_PLAIN_LABELS: Record<AlgorithmId, string> = {
+  hnsw: 'Search Beam Width (ef_search)',
+  vamana: 'Beam Width (L)',
+  ivf_pq: 'Clusters Probed (nprobe)',
+  sq8: 'Exact Rescore Pool (rescore_k)',
+  binary_quant: 'Exact Rescore Pool (rescore_k)',
+  brute_force: 'Exact Full Scan',
+};
+
+function getClusterColor(dataset: Dataset3D, nodeId: number, clusterId: number): string {
+  const cat = dataset.papers?.[nodeId]?.category;
+  if (cat && ARXIV_CATEGORY_META[cat]) {
+    return ARXIV_CATEGORY_META[cat].color;
+  }
+  return CLUSTER_CATALOG[Math.abs(clusterId) % CLUSTER_CATALOG.length]?.color ?? '#22D3EE';
 }
 
 export const ControlDock: React.FC<ControlDockProps> = ({
@@ -98,20 +116,40 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 
   const algCfg = ALGORITHM_CONFIGS[algorithm];
   const resolvedId = queryId ?? 0;
-  const queryLabel = queryId !== null ? dataset.labels[queryId] ?? `#${queryId}` : 'Expression Vector';
+  const hasPapers = Array.isArray(dataset.papers) && dataset.papers.length > 0;
+  const queryLabel =
+    queryId !== null ? dataset.labels[queryId] ?? `#${queryId}` : 'Natural-Language Query';
   const queryClusterId = dataset.clusters[resolvedId] ?? 0;
   const queryCluster =
     clusterNames[queryClusterId] ??
     CLUSTER_CATALOG[queryClusterId % CLUSTER_CATALOG.length]?.name ??
-    `Cluster #${queryClusterId + 1}`;
+    `Topic #${queryClusterId + 1}`;
 
-  const matchingWords = useMemo(() => {
+  const matchingItems = useMemo(() => {
     const q = searchText.trim().toLowerCase();
-    const results: { id: number; label: string; cluster: number }[] = [];
+    const results: {
+      id: number;
+      label: string;
+      cluster: number;
+      category?: string;
+      year?: number;
+    }[] = [];
     for (let i = 0; i < dataset.count; i++) {
       const label = dataset.labels[i];
-      if (!q || label.toLowerCase().includes(q)) {
-        results.push({ id: i, label, cluster: dataset.clusters[i] ?? 0 });
+      const paper = dataset.papers?.[i];
+      const matchesQuery =
+        !q ||
+        label.toLowerCase().includes(q) ||
+        (paper?.category.toLowerCase().includes(q) ?? false) ||
+        (paper?.arxiv_id.toLowerCase().includes(q) ?? false);
+      if (matchesQuery) {
+        results.push({
+          id: i,
+          label,
+          cluster: dataset.clusters[i] ?? 0,
+          category: paper?.category,
+          year: paper?.year,
+        });
         if (results.length >= 28) break;
       }
     }
@@ -136,16 +174,16 @@ export const ControlDock: React.FC<ControlDockProps> = ({
   return (
     <aside
       aria-label="Laboratory Controls"
-      className="pointer-events-auto flex w-full flex-col gap-3 rounded-xl border border-slate-700/40 bg-[#10141E]/90 p-3.5 shadow-2xl backdrop-blur-md lg:w-[316px]"
+      className="pointer-events-auto flex w-full flex-col gap-3 rounded-xl border border-slate-800/80 bg-[#0C1018]/92 p-3.5 shadow-2xl backdrop-blur-md lg:w-[318px]"
     >
       {/* Mode: EXPLORE */}
       {(mode === 'explore' || (mode === 'byo' && isCustomByo)) && (
         <>
-          {/* Node Picker */}
+          {/* Paper / Node Picker */}
           <div>
             <div className="mb-1.5 flex items-center justify-between">
               <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Dataset Node Picker
+                {hasPapers ? 'Focus Specific Paper' : 'Focus Dataset Node'}
               </span>
               <button
                 type="button"
@@ -153,12 +191,12 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                 className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] text-cyan-400 transition hover:bg-cyan-500/15"
               >
                 <Shuffle className="h-3 w-3" />
-                Next
+                Random Paper
               </button>
             </div>
 
             <div className="relative">
-              <div className="flex items-center gap-2 rounded-lg border border-slate-700/60 bg-[#090B10]/90 px-2.5 py-1.5 focus-within:border-cyan-400/70">
+              <div className="flex items-center gap-2 rounded-lg border border-slate-700/60 bg-[#07090E]/95 px-2.5 py-1.5 focus-within:border-cyan-400/70">
                 <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                 <input
                   type="text"
@@ -174,8 +212,8 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                   onBlur={() => {
                     setTimeout(() => setDropdownOpen(false), 160);
                   }}
-                  placeholder="Filter node label..."
-                  aria-label="Filter dataset node label"
+                  placeholder={hasPapers ? 'Filter by paper title, cs.CL, or ID...' : 'Filter node label...'}
+                  aria-label="Filter paper or dataset node"
                   className="w-full bg-transparent font-mono text-xs text-slate-100 outline-none placeholder:text-slate-500"
                 />
                 {queryId !== null && (
@@ -186,14 +224,14 @@ export const ControlDock: React.FC<ControlDockProps> = ({
               </div>
 
               {dropdownOpen && (
-                <div className="va-scroll absolute left-0 right-0 top-full z-40 mt-1 max-h-48 overflow-y-auto rounded-lg border border-slate-700/70 bg-[#0D111A] p-1 shadow-2xl">
-                  {matchingWords.length === 0 ? (
+                <div className="va-scroll absolute left-0 right-0 top-full z-40 mt-1 max-h-52 overflow-y-auto rounded-lg border border-slate-700/70 bg-[#0A0E17] p-1 shadow-2xl">
+                  {matchingItems.length === 0 ? (
                     <div className="px-2.5 py-2 font-mono text-[11px] text-slate-500">
-                      No matching vectors
+                      No matching papers
                     </div>
                   ) : (
-                    matchingWords.map((item) => {
-                      const cMeta = CLUSTER_CATALOG[item.cluster % CLUSTER_CATALOG.length];
+                    matchingItems.map((item) => {
+                      const dotColor = getClusterColor(dataset, item.id, item.cluster);
                       return (
                         <button
                           key={item.id}
@@ -203,20 +241,22 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                             onSelectQuery(item.id);
                             setDropdownOpen(false);
                           }}
-                          className={`flex w-full items-center justify-between rounded px-2 py-1 text-left font-mono text-xs transition ${
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left font-mono text-xs transition ${
                             item.id === queryId
                               ? 'bg-cyan-500/20 text-cyan-300'
                               : 'text-slate-300 hover:bg-slate-800/80'
                           }`}
                         >
-                          <span className="flex items-center gap-2 truncate">
+                          <span className="flex min-w-0 items-center gap-2">
                             <span
                               className="h-2 w-2 shrink-0 rounded-full"
-                              style={{ backgroundColor: cMeta?.color ?? '#22D3EE' }}
+                              style={{ backgroundColor: dotColor }}
                             />
                             <span className="truncate">{item.label}</span>
                           </span>
-                          <span className="text-[10px] text-slate-500">#{item.id}</span>
+                          <span className="shrink-0 text-[10px] text-slate-500">
+                            {item.category ? `${item.category}${item.year ? ` · ${item.year}` : ''}` : `#${item.id}`}
+                          </span>
                         </button>
                       );
                     })
@@ -227,7 +267,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 
             <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
               <span className="truncate">{queryCluster}</span>
-              <span className="font-mono text-[10px] text-slate-500">Tap any 3D node</span>
+              <span className="font-mono text-[10px] text-slate-500">Click any 3D dot</span>
             </div>
           </div>
 
@@ -235,13 +275,13 @@ export const ControlDock: React.FC<ControlDockProps> = ({
           <div className="border-t border-slate-800/80 pt-2.5">
             <div className="mb-1.5 flex items-center justify-between">
               <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Index Algorithm (6)
+                Vector Engine (6 Rust Indexes)
               </span>
               <span className="font-mono text-[10px]" style={{ color: algCfg.color }}>
                 {algCfg.memoryFactorLabel}
               </span>
             </div>
-            <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#090B10]/90 p-1">
+            <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#07090E]/95 p-1">
               {ALGORITHM_ORDER.map((id) => {
                 const cfg = ALGORITHM_CONFIGS[id];
                 const active = id === algorithm;
@@ -272,12 +312,15 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 
           {/* Tuning Parameter Slider */}
           <div className="border-t border-slate-800/80 pt-2.5">
-            <div className="mb-1 flex items-center justify-between">
+            <div className="mb-1 flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                <SlidersHorizontal className="h-3 w-3" />
-                {algCfg.paramName}
+                <SlidersHorizontal className="h-3 w-3 shrink-0" />
+                <span className="truncate">{PARAM_PLAIN_LABELS[algorithm]}</span>
               </span>
-              <span className="font-mono text-xs font-semibold tabular-nums" style={{ color: algCfg.color }}>
+              <span
+                className="shrink-0 font-mono text-xs font-semibold tabular-nums"
+                style={{ color: algCfg.color }}
+              >
                 {algorithm === 'brute_force' ? 'exact (100%)' : paramValue}
               </span>
             </div>
@@ -293,12 +336,12 @@ export const ControlDock: React.FC<ControlDockProps> = ({
               className="va-range w-full disabled:opacity-40"
             />
             <div className="mt-0.5 flex justify-between font-mono text-[10px] text-slate-500">
-              <span>{algorithm === 'brute_force' ? 'Scan all' : `Fast (${algCfg.paramMin})`}</span>
-              <span>{algorithm === 'brute_force' ? 'Exact' : `Accurate (${algCfg.paramMax})`}</span>
+              <span>{algorithm === 'brute_force' ? 'Scan every paper' : `Faster (${algCfg.paramMin})`}</span>
+              <span>{algorithm === 'brute_force' ? '100% recall' : `Higher Recall (${algCfg.paramMax})`}</span>
             </div>
             {algorithm === 'ivf_pq' && (
               <div className="mt-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 font-mono text-[10px] text-amber-300">
-                Voronoi cells light up live as nprobe probes coarse centroids
+                Voronoi cluster spheres illuminate as nprobe expands
               </div>
             )}
           </div>
@@ -308,10 +351,10 @@ export const ControlDock: React.FC<ControlDockProps> = ({
             <div className="mb-1.5 flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                 <Layers className="h-3 w-3" />
-                Graph Layers
+                3D Graph Layers
               </span>
               <span className="font-mono text-[10px] text-slate-500">
-                {algorithm === 'hnsw' ? `L0–L${dataset.topology.max_layer}` : 'L0 flat'}
+                {algorithm === 'hnsw' ? `L0–L${dataset.topology.max_layer} skip map` : 'Flat L0'}
               </span>
             </div>
             <div className="flex flex-wrap gap-1.5">
@@ -347,16 +390,16 @@ export const ControlDock: React.FC<ControlDockProps> = ({
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
               <Zap className="h-3.5 w-3.5" />
-              Simultaneous 3-Index Race
+              Simultaneous Engine Race
             </span>
           </div>
           <p className="text-xs leading-relaxed text-slate-300">
-            Fires <span className="text-cyan-300">HNSW</span>,{' '}
+            Runs <span className="text-cyan-300">HNSW</span>,{' '}
             <span className="text-emerald-300">Vamana</span>, and{' '}
-            <span className="text-amber-300">IVF-PQ</span> simultaneously on the exact same
-            query vector. Scrub the bottom Race Timeline to compare paths step-by-step.
+            <span className="text-amber-300">IVF-PQ</span> side-by-side on the exact same
+            query. Scrub the timeline below to compare hop efficiency.
           </p>
-          <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#090B10] p-2.5 font-mono text-[11px]">
+          <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#07090E] p-2.5 font-mono text-[11px]">
             <div className="flex items-center justify-between">
               <span className="flex items-center gap-2 text-cyan-300">
                 <span className="h-2.5 w-2.5 rounded-full bg-cyan-400" /> HNSW
@@ -382,7 +425,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
             className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-cyan-400/50 bg-cyan-500/20 px-3 py-2 font-mono text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/30"
           >
             <Zap className="h-3.5 w-3.5" />
-            Re-Run Synchronized Race
+            Replay Engine Race
           </button>
         </div>
       )}
@@ -393,12 +436,14 @@ export const ControlDock: React.FC<ControlDockProps> = ({
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
               <Filter className="h-3.5 w-3.5" />
-              Filtered ANN Failure Lab
+              Why Permission Filters Break AI
             </span>
           </div>
           <p className="text-xs leading-relaxed text-slate-300">
-            Select a ~8% selectivity category to observe why naive post-filtering collapses recall
-            vs. inline predicate-aware HNSW (ACORN 2-hop bridging).
+            Restrict search to one research category (~12% of papers). Watch{' '}
+            <span className="text-rose-300">Post-Filtering</span> stall while{' '}
+            <span className="text-emerald-300">Inline ACORN</span> walks disallowed bridge nodes to
+            recover full accuracy.
           </p>
 
           <div>
@@ -406,13 +451,13 @@ export const ControlDock: React.FC<ControlDockProps> = ({
               htmlFor="filter-cluster-select"
               className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-slate-400"
             >
-              Predicate Category
+              Allowed Topic / Tenant Filter
             </label>
             <select
               id="filter-cluster-select"
               value={filterClusterId}
               onChange={(e) => onChangeFilterCluster(Number(e.target.value))}
-              className="w-full rounded-lg border border-slate-700 bg-[#090B10] px-2.5 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-400"
+              className="w-full rounded-lg border border-slate-700 bg-[#07090E] px-2.5 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-400"
             >
               {clusterNames.map((name, idx) => (
                 <option key={idx} value={idx}>
@@ -424,9 +469,9 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 
           <div>
             <span className="mb-1.5 block font-mono text-[10px] uppercase tracking-wider text-slate-400">
-              3D Scene Strategy View
+              3D Traversal Strategy
             </span>
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#090B10] p-1">
+            <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#07090E] p-1">
               <button
                 type="button"
                 onClick={() => onChangeFilterStrategy('naive_post_filter')}
@@ -454,7 +499,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 
           <div>
             <div className="mb-1 flex items-center justify-between font-mono text-[10px]">
-              <span className="uppercase tracking-wider text-slate-400">ef_search</span>
+              <span className="uppercase tracking-wider text-slate-400">Beam Width (ef_search)</span>
               <span className="text-cyan-300 tabular-nums">{filterEf}</span>
             </div>
             <input
@@ -471,16 +516,16 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 
           <div className="grid grid-cols-2 gap-x-2 gap-y-1 border-t border-slate-800/80 pt-2 font-mono text-[10px] text-slate-400">
             <span className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-cyan-400" /> Matching Cluster
+              <span className="h-2 w-2 rounded-full bg-cyan-400" /> Allowed Paper
             </span>
             <span className="flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-amber-400" /> Bridge Node
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-emerald-400" /> Returned Result
+              <span className="h-2 w-2 rounded-full bg-emerald-400" /> Top Match
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-slate-600" /> Dimmed (Filtered Out)
+              <span className="h-2 w-2 rounded-full bg-slate-600" /> Filtered Out
             </span>
           </div>
         </div>
@@ -492,11 +537,11 @@ export const ControlDock: React.FC<ControlDockProps> = ({
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
               <GitBranch className="h-3.5 w-3.5" />
-              Watch the Graph Build
+              Index Construction X-Ray
             </span>
           </div>
 
-          <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#090B10] p-1">
+          <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#07090E] p-1">
             <button
               type="button"
               onClick={() => onChangeBuildLabKind('vamana')}
@@ -524,9 +569,9 @@ export const ControlDock: React.FC<ControlDockProps> = ({
           {buildLabKind === 'vamana' ? (
             <div className="space-y-2.5">
               <p className="text-xs leading-relaxed text-slate-300">
-                Scrub Vamana&apos;s two-pass <code className="text-emerald-300">RobustPrune</code>:
+                Compare Vamana&apos;s two-pass <code className="text-emerald-300">RobustPrune</code>:
                 Pass 2 (<span className="text-emerald-300">α={vamanaPruneDiff.pass2_alpha}</span>)
-                prunes short redundant edges and forges long-range highway links.
+                cuts redundant short edges and adds long-range highway links.
               </p>
               <div className="grid grid-cols-2 gap-1.5">
                 <button
@@ -535,7 +580,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                   className={`rounded-lg border px-2.5 py-2 font-mono text-xs transition ${
                     vamanaPass === 1
                       ? 'border-sky-400/60 bg-sky-500/15 text-sky-200'
-                      : 'border-slate-800 bg-[#090B10] text-slate-400'
+                      : 'border-slate-800 bg-[#07090E] text-slate-400'
                   }`}
                 >
                   Pass 1 (α={vamanaPruneDiff.pass1_alpha.toFixed(1)})
@@ -546,7 +591,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                   className={`rounded-lg border px-2.5 py-2 font-mono text-xs transition ${
                     vamanaPass === 2
                       ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-200'
-                      : 'border-slate-800 bg-[#090B10] text-slate-400'
+                      : 'border-slate-800 bg-[#07090E] text-slate-400'
                   }`}
                 >
                   Pass 2 (α={vamanaPruneDiff.pass2_alpha.toFixed(1)})
@@ -566,7 +611,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
           ) : (
             <div className="space-y-2.5">
               <p className="text-xs leading-relaxed text-slate-300">
-                Scrub HNSW incremental insertion across 6 build stages as nodes populate L0 and
+                Scrub HNSW incremental insertion across 6 stages as papers populate Layer 0 and
                 promote to upper skip-layers.
               </p>
               <div>
@@ -607,7 +652,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                 className="inline-flex items-center gap-1 rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:border-cyan-400/50 hover:text-cyan-300"
               >
                 <RotateCcw className="h-2.5 w-2.5" />
-                Reset GloVe
+                Restore ArXiv
               </button>
             )}
           </div>
@@ -628,7 +673,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
             className={`cursor-pointer rounded-lg border border-dashed p-3 text-center transition ${
               dragActive
                 ? 'border-cyan-400 bg-cyan-500/10'
-                : 'border-slate-700 bg-[#090B10]/80 hover:border-slate-500'
+                : 'border-slate-700 bg-[#07090E]/85 hover:border-slate-500'
             }`}
           >
             <input
@@ -643,10 +688,10 @@ export const ControlDock: React.FC<ControlDockProps> = ({
             />
             <div className="font-mono text-[11px] text-slate-200">
               Drop <code className="text-cyan-300">.json</code> or{' '}
-              <code className="text-cyan-300">.csv</code> vectors
+              <code className="text-cyan-300">.csv</code> embeddings
             </div>
             <div className="mt-0.5 font-mono text-[10px] text-slate-500">
-              Runs in-browser PCA power iteration → 3D
+              Projects to 3D via in-browser PCA power iteration
             </div>
           </div>
 
@@ -680,7 +725,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
             onChange={(e) => setByoDraft(e.target.value)}
             placeholder="Or paste CSV rows (label,x1,x2,x3...) or JSON [[...], [...]]"
             aria-label="Paste custom JSON or CSV vectors"
-            className="w-full rounded-lg border border-slate-800 bg-[#090B10] p-2 font-mono text-[10px] text-slate-200 outline-none focus:border-cyan-400/70"
+            className="w-full rounded-lg border border-slate-800 bg-[#07090E] p-2 font-mono text-[10px] text-slate-200 outline-none focus:border-cyan-400/70"
           />
           <button
             type="button"

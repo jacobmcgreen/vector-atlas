@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 ann-core.workspace = true
 ann-hnsw.workspace = true
+ann-hybrid.workspace = true
 ann-ivfpq.workspace = true
 ann-quant.workspace = true
 ann-vamana.workspace = true

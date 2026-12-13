@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
   ALGORITHM_CONFIGS,
+  ARXIV_CATEGORY_META,
   STEP_KIND_META,
   type AlgorithmId,
   type Dataset3D,
@@ -58,6 +59,9 @@ interface HoveredNodeInfo {
   label: string;
   clusterName: string;
   maxLayer: number;
+  year?: number;
+  category?: string;
+  arxivId?: string;
   x: number;
   y: number;
 }
@@ -276,7 +280,7 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     renderer.setPixelRatio(dpr);
-    renderer.setClearColor(0x090b10, 1);
+    renderer.setClearColor(0x07090e, 1);
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
@@ -286,7 +290,7 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.fog = new THREE.FogExp2(0x090b10, 0.018);
+    scene.fog = new THREE.FogExp2(0x07090e, 0.018);
 
     const camera = new THREE.PerspectiveCamera(
       46,
@@ -498,11 +502,15 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
         if (hit) {
           const { dataset: ds, topology: topo } = stateRef.current;
           const clusterId = ds.clusters[hit.nodeId] ?? 0;
+          const paper = ds.papers?.[hit.nodeId];
           setHoveredInfo({
             nodeId: hit.nodeId,
-            label: ds.labels[hit.nodeId] ?? `#${hit.nodeId}`,
-            clusterName: getClusterDisplayName(ds, clusterId),
+            label: paper?.title ?? ds.labels[hit.nodeId] ?? `#${hit.nodeId}`,
+            clusterName: paper?.category_name ?? getClusterDisplayName(ds, clusterId),
             maxLayer: topo.node_max_layer[hit.nodeId] ?? 0,
+            year: paper?.year,
+            category: paper?.category,
+            arxivId: paper?.arxiv_id,
             x: e.clientX - rect.left,
             y: e.clientY - rect.top,
           });
@@ -1252,7 +1260,7 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
 
   if (!webglSupported) {
     return (
-      <div className="relative flex h-full w-full flex-col items-center justify-center bg-[#090B10] p-6 text-center">
+      <div className="relative flex h-full w-full flex-col items-center justify-center bg-[#07090E] p-6 text-center">
         <div className="max-w-lg rounded-xl border border-slate-800 bg-slate-900/70 p-6">
           <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-400">
             <Layers className="h-5 w-5" />
@@ -1279,19 +1287,41 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
     );
   }
 
+  const selectedPaper = queryId !== null ? dataset.papers?.[queryId] : undefined;
+  const selectedCatColor = selectedPaper
+    ? ARXIV_CATEGORY_META[selectedPaper.category]?.color ?? '#22D3EE'
+    : '#22D3EE';
+
   return (
-    <div className="relative h-full w-full overflow-hidden bg-[#090B10]">
+    <div className="relative h-full w-full overflow-hidden bg-[#07090E]">
       <div
         ref={containerRef}
         className="h-full w-full select-none"
-        aria-label="3D Vector Atlas ANN Graph Canvas — drag to orbit, scroll or pinch to zoom, tap any node to search"
+        aria-label="3D Vector Atlas ANN Graph Canvas — drag to orbit, scroll or pinch to zoom, click any node to search"
       />
+
+      {selectedPaper && mode === 'explore' && (
+        <div className="pointer-events-none absolute left-1/2 top-3 z-20 hidden max-w-md -translate-x-1/2 items-center gap-2 rounded-full border border-slate-700/70 bg-[#0C1018]/90 px-3 py-1.5 shadow-lg backdrop-blur-md xl:flex">
+          <span
+            className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium"
+            style={{
+              backgroundColor: `${selectedCatColor}1A`,
+              color: selectedCatColor,
+            }}
+          >
+            {selectedPaper.category} · {selectedPaper.year}
+          </span>
+          <span className="truncate text-xs font-medium text-slate-100">
+            {selectedPaper.title}
+          </span>
+        </div>
+      )}
 
       <button
         type="button"
         onClick={() => cameraControlRef.current?.reset()}
         title="Reset 3D camera orbit"
-        className="absolute right-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-lg border border-slate-700/60 bg-[#10141E]/85 px-2.5 py-1.5 font-mono text-[11px] text-slate-300 backdrop-blur-md transition hover:border-cyan-400/50 hover:text-cyan-300 lg:right-[340px]"
+        className="absolute right-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-lg border border-slate-700/60 bg-[#0C1018]/90 px-2.5 py-1.5 font-mono text-[11px] text-slate-300 backdrop-blur-md transition hover:border-cyan-400/50 hover:text-cyan-300 lg:right-[340px]"
       >
         <RotateCcw className="h-3.5 w-3.5" />
         Reset View
@@ -1299,22 +1329,39 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
 
       {hoveredInfo && (
         <div
-          className="pointer-events-none absolute z-30 rounded-lg border border-cyan-400/40 bg-[#0D111A]/95 px-2.5 py-1.5 shadow-xl backdrop-blur-md"
+          className="pointer-events-none absolute z-30 max-w-xs rounded-xl border border-cyan-400/40 bg-[#0A0E17]/95 px-3 py-2 shadow-2xl backdrop-blur-md"
           style={{
-            left: Math.min(hoveredInfo.x + 14, (containerRef.current?.clientWidth ?? 800) - 210),
-            top: Math.max(12, hoveredInfo.y - 44),
+            left: Math.max(12, Math.min(hoveredInfo.x + 14, (containerRef.current?.clientWidth ?? 800) - 310)),
+            top: Math.max(12, hoveredInfo.y - 56),
           }}
         >
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-xs font-semibold text-slate-100">
-              {hoveredInfo.label}
-            </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {hoveredInfo.category && (
+              <span
+                className="rounded px-1.5 py-0.5 font-mono text-[10px] font-medium"
+                style={{
+                  backgroundColor: `${ARXIV_CATEGORY_META[hoveredInfo.category]?.color ?? '#22D3EE'}20`,
+                  color: ARXIV_CATEGORY_META[hoveredInfo.category]?.color ?? '#22D3EE',
+                }}
+              >
+                {hoveredInfo.category}
+              </span>
+            )}
+            {hoveredInfo.year && (
+              <span className="font-mono text-[10px] text-slate-300 tabular-nums">
+                {hoveredInfo.year}
+              </span>
+            )}
             <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
               L{hoveredInfo.maxLayer}
             </span>
           </div>
-          <div className="mt-0.5 text-[10px] text-slate-400">
-            #{hoveredInfo.nodeId} · {hoveredInfo.clusterName} · Click to query
+          <div className="mt-1 line-clamp-2 text-xs font-semibold leading-snug text-slate-100">
+            {hoveredInfo.label}
+          </div>
+          <div className="mt-1 font-mono text-[10px] text-slate-400">
+            {hoveredInfo.arxivId ? `arXiv:${hoveredInfo.arxivId} · ` : `#${hoveredInfo.nodeId} · `}
+            {hoveredInfo.clusterName} · Click to query
           </div>
         </div>
       )}

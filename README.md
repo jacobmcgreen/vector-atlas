@@ -3,9 +3,9 @@
 **Live Demo:** https://web-virid-psi-51.vercel.app  
 **Repository:** https://github.com/jacobmcgreen/vector-atlas
 
-**Vector Atlas** is a from-scratch Rust + WebAssembly (`simd128`) Approximate Nearest Neighbor (ANN) search engine and 5-mode interactive 3D laboratory built on real **GloVe-100d** word embeddings.
+**Vector Atlas** is a from-scratch Rust + WebAssembly (`simd128`) Approximate Nearest Neighbor (ANN) & Hybrid Retrieval search engine and interactive 3D laboratory built on real **ArXiv AI/ML papers (1,600 papers across 8 CS domains)** and **50k GloVe-100d** benchmarks.
 
-Every core index—**SIMD Brute-Force**, **HNSW**, **Vamana (DiskANN)**, **IVF-PQ**, **SQ8 (Int8)**, and **Binary 1-Bit Quantization**—is implemented in pure Rust with zero external ANN libraries, compiled both to native SIMD (`aarch64` NEON / `x86_64` AVX2+FMA) and to a **343 KiB WASM SIMD128** module running live in the browser alongside a **12,000-word Int8 (`VQB1`) semantic vocabulary**.
+Every core index—**SIMD Brute-Force**, **HNSW**, **Vamana (DiskANN)**, **IVF-PQ**, **SQ8 (Int8)**, **Binary 1-Bit Quantization**, and **BM25 + Reciprocal Rank Fusion (`ann-hybrid`)**—is implemented in pure Rust with zero external ANN or search-engine libraries, compiled both to native SIMD (`aarch64` NEON / `x86_64` AVX2+FMA) and to a **~405 KiB WASM SIMD128** module running live in the browser alongside a **12,000-word Int8 (`VQB1`) semantic vocabulary**.
 
 ## Architecture
 
@@ -14,14 +14,16 @@ vector-atlas/
 ├── crates/
 │   ├── ann-core/       # SIMD kernels (NEON, AVX2/FMA, WASM SIMD128, scalar), Metric, VBIN, VQB1 VocabSq8, PcaProjection, eval
 │   ├── ann-hnsw/       # HNSW (Malkov & Yashunin 2018) w/ Algorithm 4 pruning, ACORN-style inline filtering & build snapshots
+│   ├── ann-hybrid/     # From-scratch BM25 inverted index (k1=1.5, b=0.75, 2x title), RRF fusion, grounded snippet highlighter
 │   ├── ann-vamana/     # DiskANN / Vamana single-layer directed graph w/ 2-pass RobustPrune (alpha = 1.0 -> 1.2) & prune diff
 │   ├── ann-ivfpq/      # Inverted File + Residual Product Quantization (k-means++, ADC LUTs, Voronoi centroid/list exports)
 │   ├── ann-quant/      # 8-bit Scalar Quantization (Sq8Index) & 1-bit Binary Quantization (BinaryQuantIndex, XOR+popcnt)
-│   ├── ann-bench/      # Native 50k benchmark & oracle verification CLI (--verify, --export-dir)
-│   └── ann-wasm/       # wasm-bindgen SIMD128 VectorAtlasEngine (6 indexes, VocabSq8 arithmetic, Race, Filtered ANN)
+│   ├── ann-bench/      # Native 50k benchmark, oracle verification (--verify), and ArXiv 3D export CLI (--arxiv-vbin, --export-dir)
+│   └── ann-wasm/       # wasm-bindgen SIMD128 VectorAtlasEngine (6 ANN indexes, BM25 + RRF Hybrid Search, VocabSq8, Race, Filtered ANN)
 ├── scripts/
+│   ├── fetch_arxiv.py   # Stdlib-only ArXiv Atom API pipeline: 1,600 papers (8 CS categories), SIF 100D embeddings, 3D PCA
 │   └── prepare_glove.py # Stdlib-only GloVe-100d pipeline: 50k .vbin, 3k PCA + named clusters, 12k VQB1 SQ8 vocab
-└── web/                # React 19 + TypeScript + Tailwind + Three.js 5-Mode 3D ANN Laboratory & 6-Index Pareto Analyzer
+└── web/                # React 19 + TypeScript + Tailwind + Three.js 3D Hybrid Retrieval & ANN Laboratory
 ```
 
 ## Implemented ANN Algorithms
@@ -55,14 +57,13 @@ Evaluated via `ann-bench --release` on **49,000 base vectors** + **1,000 held-ou
 | **Binary 1-Bit** | `rescore_k = 128` | 0.7386 | 8,274.3 | 49,128.0 | **0.75 MiB** | 19.2 ms |
 | **Binary 1-Bit** | `rescore_k = 256` | 0.8238 | 6,285.1 | 49,256.0 | **0.75 MiB** | 19.2 ms |
 
-## WASM SIMD128 + 5-Mode 3D Laboratory
+## Vector Atlas v3 — 5-Act Interactive Experience
 
-- **Free-Text & Vector Arithmetic (`VocabSq8`)**: Loads `glove100_vocab_sq8.bin` (12,000 English words in `VQB1` Int8 format, 1.27 MiB) into Rust WASM to parse expressions like `"king - man + woman"`, `"paris - france + japan"`, or `"quantum physics black hole"`, projecting the query beacon into 3D via `PcaProjection` and searching live in WASM.
-- **Explore Mode**: Switch across all 6 indexes with live parameter tuning (`ef_search`, `L`, `nprobe`, `rescore_k`), hop-timeline scrubbing, and translucent 3D Voronoi cluster shells when probing IVF-PQ coarse centroids.
-- **Algorithm Race**: Runs HNSW, Vamana, IVF-PQ, SQ8, and Binary 1-bit simultaneously on the same query with synchronized 3D traversal pulses and a live scoreboard.
-- **Filter Lab**: Compares Naive Post-Filtering vs. Inline Predicate-Aware HNSW (ACORN-style) at ~8% semantic category selectivity, highlighting traversed bridge nodes and live Recall@10 recovery.
-- **Build Lab**: Scrubs Vamana `RobustPrune` (`alpha = 1.0 -> 1.2`, pruned short edges vs. newly forged long-range highways) and HNSW's 6 incremental construction stages.
-- **BYO Vectors**: Drag-and-drop or paste `.json` / `.csv` embeddings (or load sample manifolds) with in-browser PCA projection into 3D.
+1. **Act I · WebGL Liquid Cursor Reveal Hero**: Editorial obsidian landing (`"Search inside the machine."`) backed by an interactive 192×192 WebGL ping-pong FBO fluid reveal shader with automatic fallback and `prefers-reduced-motion` static reveal toggle.
+2. **Act II · Scroll-Scrubbed 3D Benchmark Flythrough**: Damped-spring 3D perspective stage (`rotateX <= 14°`) walking through *Highway Maps Over Brute Force*, *Compress Memory 25×*, and *Why Enterprise Filters Break AI* with live 50k benchmark figures.
+3. **Act III · Live ArXiv AI/ML Hybrid Search & 3D X-Ray Lab**: Searches **1,600 real ArXiv papers** across 8 balanced CS categories (`cs.AI`, `cs.LG`, `cs.CL`, `cs.CV`, `cs.RO`, `cs.DB`, `cs.CR`, `cs.DC`) inside the browser via **Rust WASM SIMD128** (`405 KiB` bundle). Combines **BM25 (`k1=1.5, b=0.75`, 2× title boost)** + **Dense ANN (`VocabSq8` 12k word embeddings)** via **Reciprocal Rank Fusion (`1/(60+r)`)** with query-grounded abstract snippet highlighting, 3D traversal inspection, **Engine Race**, **Permission Filters** (Naive Post-Filter vs. Inline ACORN), **Graph Build X-Ray** (Vamana `RobustPrune` diff & 6-stage HNSW), and **BYO Vectors**.
+4. **Act IV · Enterprise Cloud Cost & SLA Simulator**: Interactive capacity & TCO planner (`100K`–`1B` vectors, `384d`–`3072d`, target QPS, recall SLA, filter selectivity) comparing AWS `r7g.2xlarge` / `i4i.2xlarge` cluster sizing across all 6 engines with Pareto trade-off visualization and copyable **Rust SDK** + **Kubernetes StatefulSet YAML** export.
+5. **Act V · 3D Cylinder Blueprint Carousel**: Spring-damped 6-card 3D cylinder of production retrieval blueprints (*Legal RAG*, *Multimodal Catalog*, *Codebase Search*, *Medical Triage*, *Fraud Telemetry*, *Agent Memory*) that load directly into both the Enterprise Simulator and Live Lab.
 
 ## Reproducing Locally
 
@@ -75,15 +76,16 @@ cargo test --workspace
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p ann-wasm --target wasm32-unknown-unknown
 ```
 
-### 2. Prepare GloVe-100d Datasets & Run 50k Benchmark Verification
+### 2. Prepare GloVe-100d & ArXiv 1,600 Datasets & Run Verification
 
 ```bash
 python3 scripts/prepare_glove.py
+python3 scripts/fetch_arxiv.py
 
 cargo run --release -p ann-bench -- \
   --dataset data/glove100_50k.vbin \
-  --dataset-3d data/glove100_3000.vbin \
-  --meta-3d data/glove100_3000_meta.json \
+  --arxiv-vbin data/arxiv_1600.vbin \
+  --arxiv-meta data/arxiv_1600_meta.json \
   --vocab data/glove100_vocab_sq8.bin \
   --queries 1000 \
   --metric cosine \
