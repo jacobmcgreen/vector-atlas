@@ -924,9 +924,13 @@ mod tests {
         assert_eq!(topo.node_max_layer.len(), 400);
         assert_eq!(topo.layer_edges.len(), topo.max_layer as usize + 1);
 
-        for id in 0..ds.len() {
-            let max_l = idx.node_levels()[id];
-            assert_eq!(max_l, topo.node_max_layer[id]);
+        for (id, (&max_l, &topo_max_l)) in idx
+            .node_levels()
+            .iter()
+            .zip(topo.node_max_layer.iter())
+            .enumerate()
+        {
+            assert_eq!(max_l, topo_max_l);
             assert!(max_l <= MAX_LAYER_CAP);
 
             for layer in 0..=max_l {
