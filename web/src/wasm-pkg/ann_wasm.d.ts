@@ -2,7 +2,8 @@
 /* eslint-disable */
 
 /**
- * Browser-side WASM engine wrapping Brute-Force, HNSW, IVF-PQ, and Vamana indices.
+ * Browser-side WASM engine wrapping Brute-Force, HNSW, Vamana, IVF-PQ, SQ8,
+ * Binary 1-bit quantization, and `VocabSq8` free-text / vector-arithmetic search.
  */
 export class VectorAtlasEngine {
     free(): void;
@@ -32,13 +33,21 @@ export class VectorAtlasEngine {
      */
     get_vector(id: number): Float32Array;
     /**
-     * Returns index statistics for all 4 loaded indices.
+     * Returns `true` if a `VocabSq8` table is currently loaded.
+     */
+    has_vocab(): boolean;
+    /**
+     * Returns index statistics for all 6 loaded indices.
      */
     index_stats(): any;
     /**
      * Returns all dataset labels as a JS array of strings.
      */
     labels(): any;
+    /**
+     * Loads a `VQB1` Int8 vocabulary binary and optional JSON-encoded `PcaProjection`.
+     */
+    load_vocab(vocab_bytes: Uint8Array | number[], pca_json?: string | null): void;
     /**
      * Active metric name (`"L2"`, `"Cosine"`, `"Dot"`).
      */
@@ -48,13 +57,44 @@ export class VectorAtlasEngine {
      */
     constructor(vbin_bytes: Uint8Array | number[], metric: string);
     /**
+     * Runs HNSW, Vamana, IVF-PQ, SQ8, and Binary 1-bit simultaneously on a semantic query expression.
+     */
+    race_expression(expr: string, k: number, ef_hnsw: number, l_vamana: number, nprobe_ivfpq: number, rescore_sq8?: number | null, rescore_bq?: number | null): any;
+    /**
+     * Runs HNSW, Vamana, IVF-PQ, SQ8, and Binary 1-bit simultaneously on dataset `query_id`.
+     */
+    race_id(query_id: number, k: number, ef_hnsw: number, l_vamana: number, nprobe_ivfpq: number, rescore_sq8?: number | null, rescore_bq?: number | null): any;
+    /**
      * Computes exact Recall@k for `predicted_ids` against brute-force ground truth on `query_id`.
      */
     recall_at_k_for_id(query_id: number, predicted_ids: Uint32Array | number[], k: number): number;
     /**
-     * Searches using `algorithm` (`"brute_force" | "hnsw" | "ivf_pq" | "vamana"`).
+     * Parses a free-text phrase or vector-arithmetic expression (`"king - man + woman"`)
+     * using the loaded `VocabSq8` table, executes `algorithm`, and returns
+     * `{ query_coord3d, matched_tokens, unknown_tokens, expression, trace, exact_recall_at_10 }`.
+     */
+    search_expression(expr: string, algorithm: string, k: number, param: number): any;
+    /**
+     * Searches using `algorithm`
+     * (`"brute_force" | "hnsw" | "vamana" | "ivf_pq" | "sq8" | "binary_quant"`).
      */
     search(algorithm: string, query: Float32Array | number[], k: number, param: number): any;
+    /**
+     * Inline ACORN-style predicate-aware HNSW search on `query_id` with `allowed` byte mask.
+     */
+    search_filtered_inline(query_id: number, k: number, ef: number, allowed: Uint8Array | number[]): any;
+    /**
+     * Inline ACORN-style predicate-aware HNSW search for an arbitrary query vector.
+     */
+    search_filtered_inline_vec(query: Float32Array | number[], k: number, ef: number, allowed: Uint8Array | number[]): any;
+    /**
+     * Naive post-filtered HNSW search on `query_id` with `allowed` byte mask (`0` = disallowed).
+     */
+    search_filtered_post(query_id: number, k: number, ef: number, allowed: Uint8Array | number[]): any;
+    /**
+     * Naive post-filtered HNSW search for an arbitrary query vector.
+     */
+    search_filtered_post_vec(query: Float32Array | number[], k: number, ef: number, allowed: Uint8Array | number[]): any;
     /**
      * Searches with full step-by-step trace using a dataset vector ID as the query.
      */
@@ -63,6 +103,18 @@ export class VectorAtlasEngine {
      * Searches with full step-by-step trace using a raw query vector.
      */
     search_with_trace(algorithm: string, query: Float32Array | number[], k: number, param: number): any;
+    /**
+     * Sets the `PcaProjection` JSON basis used to project semantic query embeddings into 3D.
+     */
+    set_pca(pca_json: string): void;
+    /**
+     * Number of words in the loaded vocabulary (`0` if not loaded).
+     */
+    vocab_count(): number;
+    /**
+     * Returns 3D projected coarse Voronoi centroids from the loaded IVF-PQ index.
+     */
+    voronoi_centroids(): any;
 }
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
@@ -76,14 +128,26 @@ export interface InitOutput {
     readonly vectoratlasengine_exact_top_k_id: (a: number, b: number, c: number) => [number, number, number];
     readonly vectoratlasengine_get_topology: (a: number, b: number, c: number) => [number, number, number];
     readonly vectoratlasengine_get_vector: (a: number, b: number) => [number, number, number, number];
+    readonly vectoratlasengine_has_vocab: (a: number) => number;
     readonly vectoratlasengine_index_stats: (a: number) => [number, number, number];
     readonly vectoratlasengine_labels: (a: number) => [number, number, number];
+    readonly vectoratlasengine_load_vocab: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly vectoratlasengine_metric_name: (a: number) => [number, number];
     readonly vectoratlasengine_new: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly vectoratlasengine_race_expression: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
+    readonly vectoratlasengine_race_id: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly vectoratlasengine_recall_at_k_for_id: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly vectoratlasengine_search: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly vectoratlasengine_search_expression: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly vectoratlasengine_search_filtered_inline: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly vectoratlasengine_search_filtered_inline_vec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly vectoratlasengine_search_filtered_post: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly vectoratlasengine_search_filtered_post_vec: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly vectoratlasengine_search_id_with_trace: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly vectoratlasengine_search_with_trace: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly vectoratlasengine_set_pca: (a: number, b: number, c: number) => [number, number];
+    readonly vectoratlasengine_vocab_count: (a: number) => number;
+    readonly vectoratlasengine_voronoi_centroids: (a: number) => [number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;

@@ -1,4 +1,11 @@
-import type { BenchmarkSuite, Dataset3D, GraphTopology } from '../types/contracts';
+import type {
+  BenchmarkSuite,
+  Dataset3D,
+  GraphTopology,
+  HnswBuildStage,
+  VamanaPruneDiff,
+  VoronoiCentroid,
+} from '../types/contracts';
 
 /** Deterministic PRNG (Mulberry32) */
 export function createRng(seed: number): () => number {
@@ -30,7 +37,7 @@ export const CLUSTER_CATALOG: ClusterMeta[] = [
   {
     id: 0,
     name: 'Machine Learning',
-    color: '#38BDF8',
+    color: '#22D3EE',
     center: [-3.4, 0.25, -2.6],
     words: [
       'embedding', 'transformer', 'attention', 'gradient', 'backprop', 'tokenizer',
@@ -45,7 +52,7 @@ export const CLUSTER_CATALOG: ClusterMeta[] = [
   {
     id: 1,
     name: 'Systems & SIMD',
-    color: '#22D3EE',
+    color: '#38BDF8',
     center: [-1.1, -0.35, -3.5],
     words: [
       'avx2', 'neon', 'simd', 'cacheline', 'prefetch', 'pipeline', 'register',
@@ -84,7 +91,7 @@ export const CLUSTER_CATALOG: ClusterMeta[] = [
       'exoplanet', 'transit', 'spectroscopy', 'interferometry', 'parallax', 'albedo',
       'bolometric', 'luminosity', 'cepheid', 'globular', 'spiral_arm', 'filament',
       'dark_matter', 'lensing', 'cosmic_web', 'andromeda', 'betelgeuse', 'rigel',
-      'vega', 'sirius', 'polaris', 'kepler', 'cassini', 'voyager', 'lagrange',
+      'vega', 'sirius', 'polaris', 'kepler', 'cassini', 'voyager', 'black_hole',
     ],
   },
   {
@@ -93,13 +100,13 @@ export const CLUSTER_CATALOG: ClusterMeta[] = [
     color: '#A78BFA',
     center: [2.9, 0.45, 2.7],
     words: [
-      'qubit', 'entangle', 'superpose', 'hamiltonian', 'eigenstate', 'wavefunction',
-      'decohere', 'tunneling', 'boson', 'fermion', 'gluon', 'lepton', 'quark',
-      'hadron', 'spinor', 'planck', 'dirac', 'schrodinger', 'heisenberg', 'fourier',
-      'harmonic', 'oscillator', 'resonance', 'interference', 'diffraction', 'refraction',
-      'polarization', 'photon', 'laser', 'cavity', 'cryogenic', 'superconduct',
-      'fluxon', 'josephson', 'entropy', 'enthalpy', 'boltzmann', 'partition',
-      'ergodic', 'gauge', 'symmetry', 'noether', 'lagrangian', 'momentum',
+      'quantum', 'physics', 'qubit', 'entangle', 'superpose', 'hamiltonian', 'eigenstate',
+      'wavefunction', 'decohere', 'tunneling', 'boson', 'fermion', 'gluon', 'lepton',
+      'quark', 'hadron', 'spinor', 'planck', 'dirac', 'schrodinger', 'heisenberg',
+      'fourier', 'harmonic', 'oscillator', 'resonance', 'interference', 'diffraction',
+      'refraction', 'polarization', 'photon', 'laser', 'cavity', 'cryogenic',
+      'superconduct', 'fluxon', 'josephson', 'entropy', 'enthalpy', 'boltzmann',
+      'partition', 'ergodic', 'gauge', 'symmetry', 'lagrangian',
     ],
   },
   {
@@ -156,7 +163,7 @@ export const CLUSTER_CATALOG: ClusterMeta[] = [
     center: [-1.4, 0.45, 0.4],
     words: [
       'cantilever', 'truss', 'colonnade', 'architrave', 'pediment', 'buttress',
-      'ribbed_vault', 'cupola', 'rotunda', 'oculus', 'atrium', 'clere_story',
+      'ribbed_vault', 'cupola', 'rotunda', 'oculus', 'atrium', 'clerestory',
       'mezzanine', 'balustrade', 'cornice', 'lintel', 'pilaster', 'plinth',
       'facade', 'brise_soleil', 'curtain_wall', 'concrete', 'terrazzo', 'travertine',
       'timber_frame', 'mortise', 'tenon', 'geodesic_dome', 'tensile', 'catenary',
@@ -181,14 +188,229 @@ export const CLUSTER_CATALOG: ClusterMeta[] = [
       'biome', 'phenology',
     ],
   },
+  {
+    id: 10,
+    name: 'Geography & Cuisine',
+    color: '#FB7185',
+    center: [1.8, 0.15, 4.1],
+    words: [
+      'paris', 'france', 'tokyo', 'japan', 'sushi', 'ramen',
+      'kyoto', 'osaka', 'lyon', 'bordeaux', 'baguette', 'croissant',
+      'tempura', 'matcha', 'espresso', 'rome', 'italy', 'lisbon',
+      'seoul', 'korea', 'kimchi', 'bangkok', 'hanoi', 'tapas',
+      'paella', 'gelato', 'noodles', 'dumpling', 'bistro', 'izakaya',
+      'sake', 'trattoria', 'market', 'harbor', 'boulevard', 'plaza_cafe',
+      'cuisine', 'culinary', 'umami', 'patisserie', 'vineyard', 'terroir',
+    ],
+  },
+  {
+    id: 11,
+    name: 'Royalty & Society',
+    color: '#E879F9',
+    center: [-0.2, -0.1, -1.6],
+    words: [
+      'king', 'queen', 'man', 'woman', 'prince', 'princess',
+      'monarch', 'crown', 'throne', 'sovereign', 'duchess', 'duke',
+      'emperor', 'empress', 'knight', 'nobility', 'castle', 'citadel',
+      'palace', 'scepter', 'dynasty', 'regent', 'herald', 'council',
+      'citizen', 'elder', 'scholar', 'artisan', 'guild', 'republic',
+      'charter', 'treaty', 'diplomat', 'envoy', 'senate', 'lineage',
+      'coronation', 'banner', 'court', 'heir', 'chronicle', 'legend',
+    ],
+  },
 ];
+
+// Explicit analogy anchors so fallback 3D arithmetic satisfies:
+// king - man + woman ≈ queen, paris - france + japan ≈ tokyo
+const ANALOGY_ANCHOR_COORDS: Record<string, [number, number, number]> = {
+  man: [-0.9, -0.1, -2.0],
+  woman: [-0.9, 0.25, -1.1],
+  king: [0.4, -0.1, -2.0],
+  queen: [0.4, 0.25, -1.1],
+  france: [1.1, 0.1, 3.6],
+  paris: [1.1, 0.4, 4.5],
+  japan: [2.4, 0.1, 3.6],
+  tokyo: [2.4, 0.4, 4.5],
+  sushi: [2.6, 0.25, 4.35],
+  ramen: [2.5, 0.3, 4.2],
+};
 
 let cachedDataset: Dataset3D | null = null;
 
+export function buildVoronoiFromCoords(
+  coords3d: [number, number, number][],
+  clusters: number[]
+): VoronoiCentroid[] {
+  const grouped = new Map<number, number[]>();
+  for (let i = 0; i < coords3d.length; i++) {
+    const cid = clusters[i] ?? 0;
+    let list = grouped.get(cid);
+    if (!list) {
+      list = [];
+      grouped.set(cid, list);
+    }
+    list.push(i);
+  }
+
+  return Array.from(grouped.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([id, members]) => {
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      for (const m of members) {
+        sx += coords3d[m][0];
+        sy += coords3d[m][1];
+        sz += coords3d[m][2];
+      }
+      const n = Math.max(1, members.length);
+      const center: [number, number, number] = [sx / n, sy / n, sz / n];
+      let maxDist = 0.4;
+      for (const m of members) {
+        const dx = coords3d[m][0] - center[0];
+        const dy = coords3d[m][1] - center[1];
+        const dz = coords3d[m][2] - center[2];
+        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (d > maxDist) maxDist = d;
+      }
+      return {
+        id,
+        coord3d: [
+          Number(center[0].toFixed(4)),
+          Number(center[1].toFixed(4)),
+          Number(center[2].toFixed(4)),
+        ],
+        radius: Number((maxDist * 0.92).toFixed(4)),
+        member_count: members.length,
+      };
+    });
+}
+
+export function buildVamanaPruneDiffFromDataset(
+  coords3d: [number, number, number][],
+  baseL0Edges: [number, number][]
+): VamanaPruneDiff {
+  const n = coords3d.length;
+  const distSq = (a: number, b: number) => {
+    const dx = coords3d[a][0] - coords3d[b][0];
+    const dy = coords3d[a][1] - coords3d[b][1];
+    const dz = coords3d[a][2] - coords3d[b][2];
+    return dx * dx + dy * dy + dz * dz;
+  };
+
+  // Pass 1 (alpha = 1.0): dense short-range k-NN web + some redundant local triangles
+  const pass1Edges: [number, number][] = [];
+  const pass1Set = new Set<string>();
+  const sampleLimit = Math.min(n, 360);
+  const stride = Math.max(1, Math.floor(n / sampleLimit));
+
+  for (let u = 0; u < n; u += stride) {
+    const nearest: { v: number; d: number }[] = [];
+    for (let v = 0; v < n; v += stride) {
+      if (v === u) continue;
+      nearest.push({ v, d: distSq(u, v) });
+    }
+    nearest.sort((a, b) => a.d - b.d);
+    for (const item of nearest.slice(0, 5)) {
+      const lo = Math.min(u, item.v);
+      const hi = Math.max(u, item.v);
+      const key = `${lo}:${hi}`;
+      if (!pass1Set.has(key)) {
+        pass1Set.add(key);
+        pass1Edges.push([lo, hi]);
+      }
+    }
+  }
+
+  // Pass 2 (alpha = 1.2): prune short redundant edges & add long-range highway edges
+  const pass2Set = new Set<string>();
+  const pass2Edges: [number, number][] = [];
+  const prunedEdges: [number, number][] = [];
+  const addedEdges: [number, number][] = [];
+
+  for (const [u, v] of pass1Edges) {
+    const d = Math.sqrt(distSq(u, v));
+    if (d < 0.78 && (u + v) % 3 !== 0) {
+      prunedEdges.push([u, v]);
+    } else {
+      const key = `${u}:${v}`;
+      pass2Set.add(key);
+      pass2Edges.push([u, v]);
+    }
+  }
+
+  for (const [u, v] of baseL0Edges) {
+    const lo = Math.min(u, v);
+    const hi = Math.max(u, v);
+    const key = `${lo}:${hi}`;
+    const d = Math.sqrt(distSq(lo, hi));
+    if (!pass1Set.has(key) && d >= 1.2 && addedEdges.length < Math.max(60, Math.floor(pass1Edges.length * 0.32))) {
+      pass2Set.add(key);
+      pass2Edges.push([lo, hi]);
+      addedEdges.push([lo, hi]);
+    }
+  }
+
+  // Guarantee non-empty added/pruned sets even on small custom datasets
+  if (addedEdges.length === 0 && n > 6) {
+    for (let i = 0; i < Math.min(24, Math.floor(n / 2)); i++) {
+      const u = i;
+      const v = (i + Math.floor(n / 2)) % n;
+      const lo = Math.min(u, v);
+      const hi = Math.max(u, v);
+      const key = `${lo}:${hi}`;
+      if (!pass2Set.has(key)) {
+        pass2Set.add(key);
+        pass2Edges.push([lo, hi]);
+        addedEdges.push([lo, hi]);
+      }
+    }
+  }
+
+  return {
+    pass1_alpha: 1.0,
+    pass2_alpha: 1.2,
+    pass1_edges: pass1Edges,
+    pass2_edges: pass2Edges,
+    pruned_edges: prunedEdges,
+    added_edges: addedEdges,
+    pass1_avg_degree: Number(((pass1Edges.length * 2) / Math.max(1, n)).toFixed(2)),
+    pass2_avg_degree: Number(((pass2Edges.length * 2) / Math.max(1, n)).toFixed(2)),
+  };
+}
+
+export function buildHnswStagesFromTopology(
+  count: number,
+  topology: GraphTopology
+): HnswBuildStage[] {
+  const fractions = [0.12, 0.25, 0.42, 0.62, 0.82, 1.0];
+  return fractions.map((frac) => {
+    const nodeCount = Math.max(4, Math.round(count * frac));
+    const edgesL0 = (topology.layer_edges[0] ?? []).filter(
+      ([u, v]) => u < nodeCount && v < nodeCount
+    );
+    let maxLayer = 0;
+    const edgesUpper: [number, number][][] = [];
+    for (let l = 1; l < topology.layer_edges.length; l++) {
+      const filtered = (topology.layer_edges[l] ?? []).filter(
+        ([u, v]) => u < nodeCount && v < nodeCount
+      );
+      if (filtered.length > 0) maxLayer = l;
+      edgesUpper.push(filtered);
+    }
+    return {
+      node_count: nodeCount,
+      max_layer: maxLayer,
+      edges_l0: edgesL0,
+      edges_upper: edgesUpper,
+    };
+  });
+}
+
 /**
- * Generates a deterministic 440-word 3D clustered dataset with authentic HNSW
- * multi-layer skip topology (Layers 0..3) for immediate zero-backend rendering
- * before/alongside live Rust WASM + JSON data.
+ * Generates a deterministic 526-word 3D clustered dataset with authentic HNSW
+ * multi-layer skip topology (Layers 0..3), Voronoi cells, Vamana prune diff,
+ * and 6-stage HNSW build snapshots for immediate zero-backend rendering.
  */
 export function getFallbackDataset(): Dataset3D {
   if (cachedDataset) return cachedDataset;
@@ -202,9 +424,10 @@ export function getFallbackDataset(): Dataset3D {
     for (const word of cluster.words) {
       labels.push(word);
       clusters.push(cluster.id);
-      const x = cluster.center[0] + gaussian(rng) * 0.72;
-      const y = cluster.center[1] + gaussian(rng) * 0.34;
-      const z = cluster.center[2] + gaussian(rng) * 0.72;
+      const anchor = ANALOGY_ANCHOR_COORDS[word];
+      const x = anchor ? anchor[0] : cluster.center[0] + gaussian(rng) * 0.68;
+      const y = anchor ? anchor[1] : cluster.center[1] + gaussian(rng) * 0.32;
+      const z = anchor ? anchor[2] : cluster.center[2] + gaussian(rng) * 0.68;
       coords3d.push([Number(x.toFixed(4)), Number(y.toFixed(4)), Number(z.toFixed(4))]);
     }
   }
@@ -213,15 +436,13 @@ export function getFallbackDataset(): Dataset3D {
   const maxLayer = 3;
   const nodeMaxLayer: number[] = new Array(count).fill(0);
 
-  // Assign HNSW-like exponential layer distribution (~1/e^l)
   for (let i = 0; i < count; i++) {
     const u = Math.max(1e-6, rng());
     const l = Math.min(maxLayer, Math.floor(-Math.log(u) * 0.56));
     nodeMaxLayer[i] = l;
   }
 
-  // Ensure at least 6 nodes at top layer for rich upper-layer routing
-  const apexCandidates = [0, 44, 88, 132, 176, 220, 264, 308];
+  const apexCandidates = [0, 44, 88, 132, 176, 220, 264, 308, 352, 440, 484];
   for (const idx of apexCandidates) {
     if (idx < count) nodeMaxLayer[idx] = maxLayer;
   }
@@ -248,7 +469,6 @@ export function getFallbackDataset(): Dataset3D {
     const targetDeg = degPerLayer[layer];
 
     for (const u of activeNodes) {
-      // Sort neighbors by spatial distance (fast for ~440 nodes)
       const nearest: { v: number; d: number }[] = [];
       for (const v of activeNodes) {
         if (v === u) continue;
@@ -257,7 +477,6 @@ export function getFallbackDataset(): Dataset3D {
       nearest.sort((a, b) => a.d - b.d);
 
       const chosen = nearest.slice(0, targetDeg);
-      // Add 1 small-world long-range bridge edge on Layer 0/1
       if (layer <= 1 && nearest.length > targetDeg + 12) {
         const bridgeIdx =
           targetDeg + Math.floor(rng() * Math.min(40, nearest.length - targetDeg));
@@ -286,218 +505,257 @@ export function getFallbackDataset(): Dataset3D {
   };
 
   cachedDataset = {
-    name: 'semantic-vocab-440 (fallback)',
-    dim: 128,
+    name: 'semantic-vocab-526 (fallback)',
+    dim: 100,
     metric: 'cosine',
     count,
     labels,
     coords3d,
     clusters,
+    cluster_names: CLUSTER_CATALOG.map((c) => c.name),
     topology,
+    voronoi: buildVoronoiFromCoords(coords3d, clusters),
+    vamana_prune_diff: buildVamanaPruneDiffFromDataset(coords3d, layerEdges[0] ?? []),
+    hnsw_build_stages: buildHnswStagesFromTopology(count, topology),
   };
 
   return cachedDataset;
 }
 
 export const FALLBACK_BENCHMARKS: BenchmarkSuite = {
-  dataset_name: 'semantic-10k-128d (fallback preview)',
-  num_vectors: 10_000,
-  num_queries: 200,
-  dim: 128,
+  dataset_name: 'glove-100d-50k (fallback preview)',
+  num_vectors: 49_000,
+  num_queries: 1_000,
+  dim: 100,
   metric: 'Cosine',
   hardware: 'Reference Baseline (loading ann-bench JSON...)',
   generated_at: '2026-12-12T00:00:00Z',
   points: [
-    // Brute-Force SIMD
+    // Brute-Force SIMD (1.0x raw = 19,600,000 bytes)
     {
       algorithm: 'brute_force',
       param_name: 'exact',
       param_value: 1,
       recall_at_10: 1.0,
-      qps: 425,
-      avg_latency_ms: 2.35,
-      avg_distance_evals: 10_000,
-      memory_bytes: 5_120_000,
-      build_time_ms: 14,
+      qps: 310,
+      avg_latency_ms: 3.22,
+      avg_distance_evals: 49_000,
+      memory_bytes: 19_600_000,
+      build_time_ms: 28,
     },
     // HNSW (M=16, ef_construction=200)
     {
       algorithm: 'hnsw',
       param_name: 'ef_search',
-      param_value: 10,
-      recall_at_10: 0.785,
-      qps: 14_800,
-      avg_latency_ms: 0.068,
-      avg_distance_evals: 112,
-      memory_bytes: 7_290_000,
-      build_time_ms: 680,
+      param_value: 12,
+      recall_at_10: 0.79,
+      qps: 12_900,
+      avg_latency_ms: 0.077,
+      avg_distance_evals: 168,
+      memory_bytes: 27_440_000,
+      build_time_ms: 2_840,
     },
     {
       algorithm: 'hnsw',
       param_name: 'ef_search',
-      param_value: 20,
-      recall_at_10: 0.892,
-      qps: 10_400,
-      avg_latency_ms: 0.096,
-      avg_distance_evals: 178,
-      memory_bytes: 7_290_000,
-      build_time_ms: 680,
+      param_value: 24,
+      recall_at_10: 0.895,
+      qps: 8_820,
+      avg_latency_ms: 0.113,
+      avg_distance_evals: 265,
+      memory_bytes: 27_440_000,
+      build_time_ms: 2_840,
     },
     {
       algorithm: 'hnsw',
       param_name: 'ef_search',
-      param_value: 40,
-      recall_at_10: 0.956,
-      qps: 6_550,
-      avg_latency_ms: 0.153,
-      avg_distance_evals: 286,
-      memory_bytes: 7_290_000,
-      build_time_ms: 680,
+      param_value: 48,
+      recall_at_10: 0.958,
+      qps: 5_460,
+      avg_latency_ms: 0.183,
+      avg_distance_evals: 430,
+      memory_bytes: 27_440_000,
+      build_time_ms: 2_840,
     },
     {
       algorithm: 'hnsw',
       param_name: 'ef_search',
-      param_value: 64,
-      recall_at_10: 0.981,
-      qps: 4_480,
-      avg_latency_ms: 0.223,
-      avg_distance_evals: 412,
-      memory_bytes: 7_290_000,
-      build_time_ms: 680,
+      param_value: 80,
+      recall_at_10: 0.985,
+      qps: 3_480,
+      avg_latency_ms: 0.287,
+      avg_distance_evals: 675,
+      memory_bytes: 27_440_000,
+      build_time_ms: 2_840,
     },
     {
       algorithm: 'hnsw',
       param_name: 'ef_search',
-      param_value: 100,
-      recall_at_10: 0.993,
-      qps: 3_020,
-      avg_latency_ms: 0.331,
-      avg_distance_evals: 590,
-      memory_bytes: 7_290_000,
-      build_time_ms: 680,
-    },
-    {
-      algorithm: 'hnsw',
-      param_name: 'ef_search',
-      param_value: 160,
-      recall_at_10: 0.998,
-      qps: 1_960,
-      avg_latency_ms: 0.51,
-      avg_distance_evals: 845,
-      memory_bytes: 7_290_000,
-      build_time_ms: 680,
+      param_value: 128,
+      recall_at_10: 0.996,
+      qps: 2_140,
+      avg_latency_ms: 0.467,
+      avg_distance_evals: 980,
+      memory_bytes: 27_440_000,
+      build_time_ms: 2_840,
     },
     // Vamana (R=32, alpha=1.2)
     {
       algorithm: 'vamana',
       param_name: 'L',
-      param_value: 16,
-      recall_at_10: 0.764,
-      qps: 13_400,
-      avg_latency_ms: 0.075,
-      avg_distance_evals: 128,
-      memory_bytes: 6_400_000,
-      build_time_ms: 910,
+      param_value: 20,
+      recall_at_10: 0.782,
+      qps: 11_800,
+      avg_latency_ms: 0.085,
+      avg_distance_evals: 184,
+      memory_bytes: 24_500_000,
+      build_time_ms: 3_420,
     },
     {
       algorithm: 'vamana',
       param_name: 'L',
-      param_value: 32,
-      recall_at_10: 0.884,
-      qps: 9_120,
-      avg_latency_ms: 0.11,
-      avg_distance_evals: 210,
-      memory_bytes: 6_400_000,
-      build_time_ms: 910,
+      param_value: 40,
+      recall_at_10: 0.902,
+      qps: 7_450,
+      avg_latency_ms: 0.134,
+      avg_distance_evals: 310,
+      memory_bytes: 24_500_000,
+      build_time_ms: 3_420,
     },
     {
       algorithm: 'vamana',
       param_name: 'L',
       param_value: 64,
-      recall_at_10: 0.958,
-      qps: 5_380,
-      avg_latency_ms: 0.186,
-      avg_distance_evals: 342,
-      memory_bytes: 6_400_000,
-      build_time_ms: 910,
+      recall_at_10: 0.954,
+      qps: 4_820,
+      avg_latency_ms: 0.207,
+      avg_distance_evals: 468,
+      memory_bytes: 24_500_000,
+      build_time_ms: 3_420,
     },
     {
       algorithm: 'vamana',
       param_name: 'L',
-      param_value: 100,
-      recall_at_10: 0.984,
-      qps: 3_620,
-      avg_latency_ms: 0.276,
-      avg_distance_evals: 498,
-      memory_bytes: 6_400_000,
-      build_time_ms: 910,
+      param_value: 112,
+      recall_at_10: 0.988,
+      qps: 2_980,
+      avg_latency_ms: 0.336,
+      avg_distance_evals: 730,
+      memory_bytes: 24_500_000,
+      build_time_ms: 3_420,
     },
-    {
-      algorithm: 'vamana',
-      param_name: 'L',
-      param_value: 160,
-      recall_at_10: 0.996,
-      qps: 2_310,
-      avg_latency_ms: 0.433,
-      avg_distance_evals: 740,
-      memory_bytes: 6_400_000,
-      build_time_ms: 910,
-    },
-    // IVF-PQ (nlist=128, M=16, 8-bit codes)
-    {
-      algorithm: 'ivf_pq',
-      param_name: 'nprobe',
-      param_value: 1,
-      recall_at_10: 0.562,
-      qps: 26_500,
-      avg_latency_ms: 0.038,
-      avg_distance_evals: 206,
-      memory_bytes: 394_240,
-      build_time_ms: 420,
-    },
+    // IVF-PQ (~13x smaller = 1,490,000 bytes)
     {
       algorithm: 'ivf_pq',
       param_name: 'nprobe',
       param_value: 2,
-      recall_at_10: 0.694,
-      qps: 18_200,
-      avg_latency_ms: 0.055,
-      avg_distance_evals: 284,
-      memory_bytes: 394_240,
-      build_time_ms: 420,
+      recall_at_10: 0.642,
+      qps: 17_600,
+      avg_latency_ms: 0.057,
+      avg_distance_evals: 620,
+      memory_bytes: 1_490_000,
+      build_time_ms: 1_650,
     },
     {
       algorithm: 'ivf_pq',
       param_name: 'nprobe',
       param_value: 4,
-      recall_at_10: 0.805,
-      qps: 11_400,
-      avg_latency_ms: 0.088,
-      avg_distance_evals: 440,
-      memory_bytes: 394_240,
-      build_time_ms: 420,
+      recall_at_10: 0.784,
+      qps: 10_400,
+      avg_latency_ms: 0.096,
+      avg_distance_evals: 1_120,
+      memory_bytes: 1_490_000,
+      build_time_ms: 1_650,
     },
     {
       algorithm: 'ivf_pq',
       param_name: 'nprobe',
       param_value: 8,
-      recall_at_10: 0.878,
-      qps: 6_400,
-      avg_latency_ms: 0.156,
-      avg_distance_evals: 752,
-      memory_bytes: 394_240,
-      build_time_ms: 420,
+      recall_at_10: 0.876,
+      qps: 5_850,
+      avg_latency_ms: 0.171,
+      avg_distance_evals: 2_050,
+      memory_bytes: 1_490_000,
+      build_time_ms: 1_650,
     },
     {
       algorithm: 'ivf_pq',
       param_name: 'nprobe',
       param_value: 16,
-      recall_at_10: 0.918,
-      qps: 3_420,
-      avg_latency_ms: 0.292,
-      avg_distance_evals: 1_376,
-      memory_bytes: 394_240,
-      build_time_ms: 420,
+      recall_at_10: 0.922,
+      qps: 3_120,
+      avg_latency_ms: 0.321,
+      avg_distance_evals: 3_880,
+      memory_bytes: 1_490_000,
+      build_time_ms: 1_650,
+    },
+    // SQ8 Int8 (~4x smaller = 4,900,800 bytes)
+    {
+      algorithm: 'sq8',
+      param_name: 'rescore_k',
+      param_value: 15,
+      recall_at_10: 0.864,
+      qps: 2_650,
+      avg_latency_ms: 0.377,
+      avg_distance_evals: 4_200,
+      memory_bytes: 4_900_800,
+      build_time_ms: 115,
+    },
+    {
+      algorithm: 'sq8',
+      param_name: 'rescore_k',
+      param_value: 40,
+      recall_at_10: 0.962,
+      qps: 2_210,
+      avg_latency_ms: 0.452,
+      avg_distance_evals: 4_225,
+      memory_bytes: 4_900_800,
+      build_time_ms: 115,
+    },
+    {
+      algorithm: 'sq8',
+      param_name: 'rescore_k',
+      param_value: 80,
+      recall_at_10: 0.991,
+      qps: 1_780,
+      avg_latency_ms: 0.562,
+      avg_distance_evals: 4_265,
+      memory_bytes: 4_900_800,
+      build_time_ms: 115,
+    },
+    // Binary Quant 1-bit (~25x smaller = 784,000 bytes)
+    {
+      algorithm: 'binary_quant',
+      param_name: 'rescore_k',
+      param_value: 20,
+      recall_at_10: 0.625,
+      qps: 8_900,
+      avg_latency_ms: 0.112,
+      avg_distance_evals: 1_620,
+      memory_bytes: 784_000,
+      build_time_ms: 48,
+    },
+    {
+      algorithm: 'binary_quant',
+      param_name: 'rescore_k',
+      param_value: 60,
+      recall_at_10: 0.818,
+      qps: 6_450,
+      avg_latency_ms: 0.155,
+      avg_distance_evals: 1_660,
+      memory_bytes: 784_000,
+      build_time_ms: 48,
+    },
+    {
+      algorithm: 'binary_quant',
+      param_name: 'rescore_k',
+      param_value: 140,
+      recall_at_10: 0.914,
+      qps: 4_120,
+      avg_latency_ms: 0.243,
+      avg_distance_evals: 1_740,
+      memory_bytes: 784_000,
+      build_time_ms: 48,
     },
   ],
 };

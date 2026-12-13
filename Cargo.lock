@@ -9,6 +9,7 @@ dependencies = [
  "ann-core",
  "ann-hnsw",
  "ann-ivfpq",
+ "ann-quant",
  "ann-vamana",
  "rayon",
  "serde",
@@ -48,6 +49,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ann-quant"
+version = "0.1.0"
+dependencies = [
+ "ann-core",
+ "rand",
+ "rand_chacha",
+ "serde",
+]
+
+[[package]]
 name = "ann-vamana"
 version = "0.1.0"
 dependencies = [
@@ -64,6 +75,7 @@ dependencies = [
  "ann-core",
  "ann-hnsw",
  "ann-ivfpq",
+ "ann-quant",
  "ann-vamana",
  "getrandom",
  "js-sys",

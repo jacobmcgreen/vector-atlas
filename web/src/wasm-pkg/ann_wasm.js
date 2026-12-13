@@ -1,7 +1,8 @@
 /* @ts-self-types="./ann_wasm.d.ts" */
 
 /**
- * Browser-side WASM engine wrapping Brute-Force, HNSW, IVF-PQ, and Vamana indices.
+ * Browser-side WASM engine wrapping Brute-Force, HNSW, Vamana, IVF-PQ, SQ8,
+ * Binary 1-bit quantization, and `VocabSq8` free-text / vector-arithmetic search.
  */
 export class VectorAtlasEngine {
     __destroy_into_raw() {
@@ -88,7 +89,15 @@ export class VectorAtlasEngine {
         return v1;
     }
     /**
-     * Returns index statistics for all 4 loaded indices.
+     * Returns `true` if a `VocabSq8` table is currently loaded.
+     * @returns {boolean}
+     */
+    has_vocab() {
+        const ret = wasm.vectoratlasengine_has_vocab(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Returns index statistics for all 6 loaded indices.
      * @returns {any}
      */
     index_stats() {
@@ -108,6 +117,28 @@ export class VectorAtlasEngine {
             throw takeFromExternrefTable0(ret[1]);
         }
         return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Loads a `VQB1` Int8 vocabulary binary and optional JSON-encoded `PcaProjection`.
+     * @param {Uint8Array | number[]} vocab_bytes
+     * @param {string | null} [pca_json]
+     */
+    load_vocab(vocab_bytes, pca_json) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passArray8ToWasm0(vocab_bytes, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = isLikeNone(pca_json) ? 0 : passStringToWasm0(pca_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.vectoratlasengine_load_vocab(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * Active metric name (`"L2"`, `"Cosine"`, `"Dot"`).
@@ -151,6 +182,50 @@ export class VectorAtlasEngine {
         return this;
     }
     /**
+     * Runs HNSW, Vamana, IVF-PQ, SQ8, and Binary 1-bit simultaneously on a semantic query expression.
+     * @param {string} expr
+     * @param {number} k
+     * @param {number} ef_hnsw
+     * @param {number} l_vamana
+     * @param {number} nprobe_ivfpq
+     * @param {number | null} [rescore_sq8]
+     * @param {number | null} [rescore_bq]
+     * @returns {any}
+     */
+    race_expression(expr, k, ef_hnsw, l_vamana, nprobe_ivfpq, rescore_sq8, rescore_bq) {
+        const val2 = +k;
+        const val3 = +ef_hnsw;
+        const val4 = +l_vamana;
+        const val5 = +nprobe_ivfpq;
+        const val6 = +(isLikeNone(rescore_sq8) ? Number.MAX_SAFE_INTEGER : (rescore_sq8) >>> 0);
+        const val7 = +(isLikeNone(rescore_bq) ? Number.MAX_SAFE_INTEGER : (rescore_bq) >>> 0);
+        const ptr0 = passStringToWasm0(expr, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.vectoratlasengine_race_expression(this.__wbg_ptr, ptr0, len0, val2, val3, val4, val5, val6, val7);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Runs HNSW, Vamana, IVF-PQ, SQ8, and Binary 1-bit simultaneously on dataset `query_id`.
+     * @param {number} query_id
+     * @param {number} k
+     * @param {number} ef_hnsw
+     * @param {number} l_vamana
+     * @param {number} nprobe_ivfpq
+     * @param {number | null} [rescore_sq8]
+     * @param {number | null} [rescore_bq]
+     * @returns {any}
+     */
+    race_id(query_id, k, ef_hnsw, l_vamana, nprobe_ivfpq, rescore_sq8, rescore_bq) {
+        const ret = wasm.vectoratlasengine_race_id(this.__wbg_ptr, query_id, k, ef_hnsw, l_vamana, nprobe_ivfpq, isLikeNone(rescore_sq8) ? Number.MAX_SAFE_INTEGER : (rescore_sq8) >>> 0, isLikeNone(rescore_bq) ? Number.MAX_SAFE_INTEGER : (rescore_bq) >>> 0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Computes exact Recall@k for `predicted_ids` against brute-force ground truth on `query_id`.
      * @param {number} query_id
      * @param {Uint32Array | number[]} predicted_ids
@@ -169,7 +244,38 @@ export class VectorAtlasEngine {
         return ret[0];
     }
     /**
-     * Searches using `algorithm` (`"brute_force" | "hnsw" | "ivf_pq" | "vamana"`).
+     * Parses a free-text phrase or vector-arithmetic expression (`"king - man + woman"`)
+     * using the loaded `VocabSq8` table, executes `algorithm`, and returns
+     * `{ query_coord3d, matched_tokens, unknown_tokens, expression, trace, exact_recall_at_10 }`.
+     * @param {string} expr
+     * @param {string} algorithm
+     * @param {number} k
+     * @param {number} param
+     * @returns {any}
+     */
+    search_expression(expr, algorithm, k, param) {
+        const val3 = +k;
+        const val4 = +param;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(expr, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(algorithm, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.vectoratlasengine_search_expression(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Searches using `algorithm`
+     * (`"brute_force" | "hnsw" | "vamana" | "ivf_pq" | "sq8" | "binary_quant"`).
      * @param {string} algorithm
      * @param {Float32Array | number[]} query
      * @param {number} k
@@ -191,6 +297,102 @@ export class VectorAtlasEngine {
             throw e;
         }
         const ret = wasm.vectoratlasengine_search(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Inline ACORN-style predicate-aware HNSW search on `query_id` with `allowed` byte mask.
+     * @param {number} query_id
+     * @param {number} k
+     * @param {number} ef
+     * @param {Uint8Array | number[]} allowed
+     * @returns {any}
+     */
+    search_filtered_inline(query_id, k, ef, allowed) {
+        const val2 = +query_id;
+        const val3 = +k;
+        const val4 = +ef;
+        const ptr0 = passArray8ToWasm0(allowed, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.vectoratlasengine_search_filtered_inline(this.__wbg_ptr, val2, val3, val4, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Inline ACORN-style predicate-aware HNSW search for an arbitrary query vector.
+     * @param {Float32Array | number[]} query
+     * @param {number} k
+     * @param {number} ef
+     * @param {Uint8Array | number[]} allowed
+     * @returns {any}
+     */
+    search_filtered_inline_vec(query, k, ef, allowed) {
+        const val3 = +k;
+        const val4 = +ef;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passArrayF32ToWasm0(query, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(allowed, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.vectoratlasengine_search_filtered_inline_vec(this.__wbg_ptr, ptr0, len0, val3, val4, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Naive post-filtered HNSW search on `query_id` with `allowed` byte mask (`0` = disallowed).
+     * @param {number} query_id
+     * @param {number} k
+     * @param {number} ef
+     * @param {Uint8Array | number[]} allowed
+     * @returns {any}
+     */
+    search_filtered_post(query_id, k, ef, allowed) {
+        const val2 = +query_id;
+        const val3 = +k;
+        const val4 = +ef;
+        const ptr0 = passArray8ToWasm0(allowed, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.vectoratlasengine_search_filtered_post(this.__wbg_ptr, val2, val3, val4, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Naive post-filtered HNSW search for an arbitrary query vector.
+     * @param {Float32Array | number[]} query
+     * @param {number} k
+     * @param {number} ef
+     * @param {Uint8Array | number[]} allowed
+     * @returns {any}
+     */
+    search_filtered_post_vec(query, k, ef, allowed) {
+        const val3 = +k;
+        const val4 = +ef;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passArrayF32ToWasm0(query, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(allowed, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.vectoratlasengine_search_filtered_post_vec(this.__wbg_ptr, ptr0, len0, val3, val4, ptr1, len1);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -244,6 +446,37 @@ export class VectorAtlasEngine {
         }
         return takeFromExternrefTable0(ret[0]);
     }
+    /**
+     * Sets the `PcaProjection` JSON basis used to project semantic query embeddings into 3D.
+     * @param {string} pca_json
+     */
+    set_pca(pca_json) {
+        const ptr0 = passStringToWasm0(pca_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.vectoratlasengine_set_pca(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Number of words in the loaded vocabulary (`0` if not loaded).
+     * @returns {number}
+     */
+    vocab_count() {
+        const ret = wasm.vectoratlasengine_vocab_count(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Returns 3D projected coarse Voronoi centroids from the loaded IVF-PQ index.
+     * @returns {any}
+     */
+    voronoi_centroids() {
+        const ret = wasm.vectoratlasengine_voronoi_centroids(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
 }
 if (Symbol.dispose) VectorAtlasEngine.prototype[Symbol.dispose] = VectorAtlasEngine.prototype.free;
 function __wbg_get_imports() {
@@ -260,6 +493,10 @@ function __wbg_get_imports() {
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
         },
+        __wbg___wbindgen_is_string_fc456fee5d3317de: function(arg0) {
+            const ret = typeof(arg0) === 'string';
+            return ret;
+        },
         __wbg___wbindgen_throw_4c88d8bf264fd984: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
@@ -267,8 +504,16 @@ function __wbg_get_imports() {
             const ret = new Array();
             return ret;
         },
+        __wbg_new_7075786089b89c5e: function() {
+            const ret = new Map();
+            return ret;
+        },
         __wbg_new_cd4348290afae586: function() {
             const ret = new Object();
+            return ret;
+        },
+        __wbg_set_8282f7e0d2d01336: function(arg0, arg1, arg2) {
+            const ret = arg0.set(arg1, arg2);
             return ret;
         },
         __wbg_set_d2d33b52458e984a: function(arg0, arg1, arg2) {
@@ -351,6 +596,10 @@ function getUint8ArrayMemory0() {
         cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
     }
     return cachedUint8ArrayMemory0;
+}
+
+function isLikeNone(x) {
+    return x === undefined || x === null;
 }
 
 function passArray32ToWasm0(arg, malloc) {

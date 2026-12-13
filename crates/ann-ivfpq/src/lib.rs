@@ -274,6 +274,17 @@ impl IvfPqIndex {
             }
         }
 
+        let coarse_centroids = if padded_dim == dim {
+            coarse.centroids
+        } else {
+            let mut compact = Vec::with_capacity(actual_nlist * dim);
+            for c in 0..actual_nlist {
+                let start = c * padded_dim;
+                compact.extend_from_slice(&coarse.centroids[start..start + dim]);
+            }
+            compact
+        };
+
         let raw_vectors = if config.rerank_top > 0 {
             Some(data.to_vec())
         } else {
@@ -289,7 +300,7 @@ impl IvfPqIndex {
             k_sub,
             num_vectors: n,
             build_time_ms: timer.elapsed_us() / 1000.0,
-            coarse_centroids: coarse.centroids,
+            coarse_centroids,
             codebooks,
             lists,
             raw_vectors,
@@ -304,6 +315,24 @@ impl IvfPqIndex {
     /// Returns the number of inverted lists actually built (`<= config.nlist`).
     pub fn num_lists(&self) -> usize {
         self.lists.len()
+    }
+
+    /// Returns the flattened coarse centroids slice (`[nlist, dim]`), `nlist`, and `dim`.
+    pub fn coarse_centroids(&self) -> (&[f32], usize, usize) {
+        (&self.coarse_centroids, self.lists.len(), self.dim)
+    }
+
+    /// Returns the number of vectors assigned to each coarse Voronoi list.
+    pub fn list_sizes(&self) -> Vec<usize> {
+        self.lists.iter().map(|list| list.ids.len()).collect()
+    }
+
+    /// Returns the vector IDs assigned to `list_id` (empty if `list_id` is out of bounds).
+    pub fn list_members(&self, list_id: usize) -> Vec<u32> {
+        self.lists
+            .get(list_id)
+            .map(|list| list.ids.clone())
+            .unwrap_or_default()
     }
 
     /// Returns the build time in milliseconds.
@@ -403,13 +432,14 @@ impl IvfPqIndex {
         }
 
         // 1. Score all coarse centroids and select the closest `actual_nprobe` lists.
+        let q_unpadded = &q_pad[..self.dim];
         let mut coarse_scores: Vec<(usize, f32)> = (0..actual_nlist)
             .map(|c| {
-                let cent = &self.coarse_centroids[c * self.padded_dim..(c + 1) * self.padded_dim];
+                let cent = &self.coarse_centroids[c * self.dim..(c + 1) * self.dim];
                 let d = match self.metric {
-                    Metric::L2 => l2_squared_simd(&q_pad, cent),
-                    Metric::Cosine => 0.5 * l2_squared_simd(&q_pad, cent),
-                    Metric::Dot => -dot_simd(&q_pad, cent),
+                    Metric::L2 => l2_squared_simd(q_unpadded, cent),
+                    Metric::Cosine => 0.5 * l2_squared_simd(q_unpadded, cent),
+                    Metric::Dot => -dot_simd(q_unpadded, cent),
                 };
                 (c, d)
             })
@@ -464,9 +494,12 @@ impl IvfPqIndex {
             let base_dist = if self.metric == Metric::Dot {
                 coarse_dist
             } else {
-                let cent = &self.coarse_centroids
-                    [list_id * self.padded_dim..(list_id + 1) * self.padded_dim];
-                for (r, (&qv, &cv)) in q_res.iter_mut().zip(q_pad.iter().zip(cent.iter())) {
+                let cent = &self.coarse_centroids[list_id * self.dim..(list_id + 1) * self.dim];
+                q_res.fill(0.0);
+                for (r, (&qv, &cv)) in q_res[..self.dim]
+                    .iter_mut()
+                    .zip(q_pad[..self.dim].iter().zip(cent.iter()))
+                {
                     *r = qv - cv;
                 }
                 self.fill_l2_lut(&q_res, sub_dim, &mut lut);
@@ -924,5 +957,62 @@ mod tests {
         assert_eq!(probes, 4);
         assert!(eval_or_hop > 0);
         assert_eq!(results, 10);
+    }
+
+    #[test]
+    fn voronoi_centroid_and_list_exports_match_dataset() {
+        let empty = VectorDataset::new(16, Vec::new(), Vec::new()).unwrap();
+        let empty_idx = IvfPqIndex::build(
+            &empty,
+            Metric::L2,
+            IvfPqConfig {
+                nlist: 8,
+                m_subspaces: 4,
+                ..Default::default()
+            },
+        );
+        assert_eq!(empty_idx.coarse_centroids(), (&[][..], 0, 16));
+        assert!(empty_idx.list_sizes().is_empty());
+        assert!(empty_idx.list_members(0).is_empty());
+
+        // Use non-divisible dim=103 with m_subspaces=16 to verify unpadded centroid stride.
+        let n = 240;
+        let dim = 103;
+        let ds = VectorDataset::generate_clustered(n, dim, 8, 77);
+        let idx = IvfPqIndex::build(
+            &ds,
+            Metric::Cosine,
+            IvfPqConfig {
+                nlist: 12,
+                m_subspaces: 16,
+                nbits: 8,
+                nprobe: 4,
+                kmeans_iters: 10,
+                rerank_top: 0,
+                seed: 77,
+            },
+        );
+
+        let (centroids, nlist, out_dim) = idx.coarse_centroids();
+        assert_eq!(nlist, idx.num_lists());
+        assert_eq!(out_dim, dim);
+        assert_eq!(centroids.len(), nlist * dim);
+
+        let sizes = idx.list_sizes();
+        assert_eq!(sizes.len(), nlist);
+        assert_eq!(sizes.iter().sum::<usize>(), n);
+
+        let mut seen = vec![false; n];
+        for (list_id, &expected_len) in sizes.iter().enumerate() {
+            let members = idx.list_members(list_id);
+            assert_eq!(members.len(), expected_len);
+            for id in members {
+                let slot = &mut seen[id as usize];
+                assert!(!*slot, "duplicate member id {id}");
+                *slot = true;
+            }
+        }
+        assert!(seen.into_iter().all(|present| present));
+        assert!(idx.list_members(nlist).is_empty());
     }
 }

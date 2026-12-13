@@ -105,6 +105,19 @@ impl VisitedBitset {
     }
 }
 
+/// Snapshot diff between Pass 1 (`alpha = 1.0`) and Pass 2 (`alpha = config.alpha`) Vamana pruning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VamanaPruneDiff {
+    pub pass1_alpha: f32,
+    pub pass2_alpha: f32,
+    pub pass1_edges: Vec<[u32; 2]>,
+    pub pass2_edges: Vec<[u32; 2]>,
+    pub pruned_edges: Vec<[u32; 2]>,
+    pub added_edges: Vec<[u32; 2]>,
+    pub pass1_avg_degree: f32,
+    pub pass2_avg_degree: f32,
+}
+
 /// Single-layer Vamana / DiskANN approximate nearest-neighbor graph index.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VamanaIndex {
@@ -120,6 +133,31 @@ pub struct VamanaIndex {
 impl VamanaIndex {
     /// Builds a Vamana graph index from `dataset` using the two-pass DiskANN algorithm.
     pub fn build(dataset: &VectorDataset, metric: Metric, config: VamanaConfig) -> Self {
+        Self::build_internal(dataset, metric, config, 0, false).0
+    }
+
+    /// Builds a Vamana graph index while capturing Pass 1 (`alpha = 1.0`) vs. Pass 2 (`config.alpha`)
+    /// edge diffs, cleanly sampled up to `max_visual_edges`.
+    pub fn build_with_prune_diff(
+        dataset: &VectorDataset,
+        metric: Metric,
+        config: VamanaConfig,
+        max_visual_edges: usize,
+    ) -> (Self, VamanaPruneDiff) {
+        let (index, diff) = Self::build_internal(dataset, metric, config, max_visual_edges, true);
+        (
+            index,
+            diff.expect("prune diff must be produced when capture_diff=true"),
+        )
+    }
+
+    fn build_internal(
+        dataset: &VectorDataset,
+        metric: Metric,
+        config: VamanaConfig,
+        max_visual_edges: usize,
+        capture_diff: bool,
+    ) -> (Self, Option<VamanaPruneDiff>) {
         let timer = Timer::now();
         let n = dataset.len();
         let dim = dataset.dim;
@@ -127,7 +165,7 @@ impl VamanaIndex {
 
         let data = dataset.data.clone();
         if n == 0 {
-            return Self {
+            let index = Self {
                 data,
                 dim,
                 metric,
@@ -136,11 +174,23 @@ impl VamanaIndex {
                 neighbors: Vec::new(),
                 build_time_ms: timer.elapsed_us() / 1000.0,
             };
+            let diff = capture_diff.then_some(VamanaPruneDiff {
+                pass1_alpha: 1.0,
+                pass2_alpha: config.alpha,
+                pass1_edges: Vec::new(),
+                pass2_edges: Vec::new(),
+                pruned_edges: Vec::new(),
+                added_edges: Vec::new(),
+                pass1_avg_degree: 0.0,
+                pass2_avg_degree: 0.0,
+            });
+            return (index, diff);
         }
 
         let medoid = compute_medoid(&data, n, dim, metric);
         let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
         let mut neighbors = init_random_graph(n, config.r_max_degree, &mut rng);
+        let mut pass1_adj: Option<Vec<Vec<u32>>> = None;
 
         if n > 1 && config.r_max_degree > 0 {
             let l_build = config.l_build.max(1);
@@ -148,7 +198,7 @@ impl VamanaIndex {
             let mut scratch = BuildScratch::new(n, l_build);
 
             // Pass 1 (alpha = 1.0) establishes connectivity; Pass 2 (config.alpha) adds shortcuts.
-            for &pass_alpha in &[1.0_f32, config.alpha] {
+            for (pass_idx, &pass_alpha) in [1.0_f32, config.alpha].iter().enumerate() {
                 order.shuffle(&mut rng);
                 for &p in &order {
                     let p_idx = p as usize;
@@ -202,10 +252,34 @@ impl VamanaIndex {
                         }
                     }
                 }
+
+                if capture_diff && pass_idx == 0 {
+                    pass1_adj = Some(neighbors.clone());
+                }
             }
         }
 
-        Self {
+        let diff = capture_diff.then(|| {
+            let p1_adj = pass1_adj.as_deref().unwrap_or(&neighbors);
+            let all_pass1 = collect_sorted_edges(p1_adj);
+            let all_pass2 = collect_sorted_edges(&neighbors);
+            let pass1_avg_degree = all_pass1.len() as f32 / n as f32;
+            let pass2_avg_degree = all_pass2.len() as f32 / n as f32;
+            let (all_pruned, all_added) = diff_sorted_edges(&all_pass1, &all_pass2);
+
+            VamanaPruneDiff {
+                pass1_alpha: 1.0,
+                pass2_alpha: config.alpha,
+                pass1_edges: downsample_edges(all_pass1, max_visual_edges),
+                pass2_edges: downsample_edges(all_pass2, max_visual_edges),
+                pruned_edges: downsample_edges(all_pruned, max_visual_edges),
+                added_edges: downsample_edges(all_added, max_visual_edges),
+                pass1_avg_degree,
+                pass2_avg_degree,
+            }
+        });
+
+        let index = Self {
             data,
             dim,
             metric,
@@ -213,7 +287,8 @@ impl VamanaIndex {
             medoid,
             neighbors,
             build_time_ms: timer.elapsed_us() / 1000.0,
-        }
+        };
+        (index, diff)
     }
 
     /// Returns the entry medoid node ID.
@@ -688,6 +763,60 @@ fn robust_prune(
     neighbors[p_idx] = new_out;
 }
 
+fn collect_sorted_edges(adj: &[Vec<u32>]) -> Vec<[u32; 2]> {
+    let total: usize = adj.iter().map(Vec::len).sum();
+    let mut edges = Vec::with_capacity(total);
+    for (u, nbrs) in adj.iter().enumerate() {
+        let u32_id = u as u32;
+        for &v in nbrs {
+            edges.push([u32_id, v]);
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+}
+
+fn diff_sorted_edges(pass1: &[[u32; 2]], pass2: &[[u32; 2]]) -> (Vec<[u32; 2]>, Vec<[u32; 2]>) {
+    let mut pruned = Vec::new();
+    let mut added = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < pass1.len() && j < pass2.len() {
+        match pass1[i].cmp(&pass2[j]) {
+            Ordering::Less => {
+                pruned.push(pass1[i]);
+                i += 1;
+            }
+            Ordering::Greater => {
+                added.push(pass2[j]);
+                j += 1;
+            }
+            Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    pruned.extend_from_slice(&pass1[i..]);
+    added.extend_from_slice(&pass2[j..]);
+    (pruned, added)
+}
+
+fn downsample_edges(edges: Vec<[u32; 2]>, max_edges: usize) -> Vec<[u32; 2]> {
+    if max_edges == 0 {
+        return Vec::new();
+    }
+    if edges.len() <= max_edges {
+        return edges;
+    }
+    let len = edges.len() as u64;
+    let cap = max_edges as u64;
+    (0..max_edges)
+        .map(|i| edges[((i as u64 * len) / cap) as usize])
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,5 +1029,73 @@ mod tests {
         for w in res.windows(2) {
             assert!(w[0].distance <= w[1].distance);
         }
+    }
+
+    #[test]
+    fn build_with_prune_diff_captures_pruned_and_added_edges() {
+        let ds = VectorDataset::generate_clustered(300, 32, 8, 42);
+        let cfg = VamanaConfig {
+            r_max_degree: 24,
+            l_build: 48,
+            l_search: 48,
+            alpha: 1.2,
+            seed: 42,
+        };
+        let baseline = VamanaIndex::build(&ds, Metric::L2, cfg);
+        let (idx, diff) = VamanaIndex::build_with_prune_diff(&ds, Metric::L2, cfg, 2500);
+
+        assert_eq!(idx.export_topology(), baseline.export_topology());
+        assert!((diff.pass1_alpha - 1.0).abs() < 1e-6);
+        assert!((diff.pass2_alpha - cfg.alpha).abs() < 1e-6);
+        assert!(diff.pass1_avg_degree > 0.0);
+        assert!(diff.pass2_avg_degree > 0.0);
+        assert!(!diff.pass1_edges.is_empty());
+        assert!(!diff.pass2_edges.is_empty());
+        assert!(
+            !diff.pruned_edges.is_empty(),
+            "expected pruned_edges to be non-empty"
+        );
+        assert!(
+            !diff.added_edges.is_empty(),
+            "expected added_edges to be non-empty"
+        );
+        assert!(diff.pass1_edges.len() <= 2500);
+        assert!(diff.pass2_edges.len() <= 2500);
+        assert!(diff.pruned_edges.len() <= 2500);
+        assert!(diff.added_edges.len() <= 2500);
+        println!(
+            "VamanaPruneDiff (n=300, R={}): pass1_avg_deg={:.2}, pass2_avg_deg={:.2}, pass1_edges={}, pass2_edges={}, pruned={}, added={}",
+            cfg.r_max_degree,
+            diff.pass1_avg_degree,
+            diff.pass2_avg_degree,
+            diff.pass1_edges.len(),
+            diff.pass2_edges.len(),
+            diff.pruned_edges.len(),
+            diff.added_edges.len()
+        );
+
+        let n = ds.len() as u32;
+        for edge in diff
+            .pass1_edges
+            .iter()
+            .chain(diff.pass2_edges.iter())
+            .chain(diff.pruned_edges.iter())
+            .chain(diff.added_edges.iter())
+        {
+            assert!(edge[0] < n && edge[1] < n, "invalid node id in {edge:?}");
+            assert_ne!(edge[0], edge[1], "unexpected self-loop {edge:?}");
+        }
+
+        // Empty dataset edge case
+        let empty = VectorDataset::new(8, Vec::new(), Vec::new()).unwrap();
+        let (empty_idx, empty_diff) =
+            VamanaIndex::build_with_prune_diff(&empty, Metric::L2, cfg, 2500);
+        assert!(empty_idx.is_empty());
+        assert!(empty_diff.pass1_edges.is_empty());
+        assert!(empty_diff.pass2_edges.is_empty());
+        assert!(empty_diff.pruned_edges.is_empty());
+        assert!(empty_diff.added_edges.is_empty());
+        assert_eq!(empty_diff.pass1_avg_degree, 0.0);
+        assert_eq!(empty_diff.pass2_avg_degree, 0.0);
     }
 }

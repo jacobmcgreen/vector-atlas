@@ -62,6 +62,12 @@ pub fn l2_squared_simd(a: &[f32], b: &[f32]) -> f32 {
         unsafe { return l2_squared_neon(a, b) }
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: simd128 is enabled at compile time via target_feature.
+        unsafe { return l2_squared_wasm_simd128(a, b) }
+    }
+
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
@@ -86,6 +92,12 @@ pub fn dot_simd(a: &[f32], b: &[f32]) -> f32 {
     {
         // SAFETY: NEON is mandatory on aarch64.
         unsafe { return dot_neon(a, b) }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: simd128 is enabled at compile time via target_feature.
+        unsafe { return dot_wasm_simd128(a, b) }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -113,6 +125,12 @@ fn dot_and_norms_sq(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
     {
         // SAFETY: NEON is mandatory on aarch64.
         unsafe { return dot_and_norms_sq_neon(a, b) }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: simd128 is enabled at compile time via target_feature.
+        unsafe { return dot_and_norms_sq_wasm_simd128(a, b) }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -434,6 +452,184 @@ unsafe fn dot_and_norms_sq_avx2_fma(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
     let mut dot = hsum_avx(acc_ab);
     let mut na = hsum_avx(acc_aa);
     let mut nb = hsum_avx(acc_bb);
+
+    while i < n {
+        let va = *pa.add(i);
+        let vb = *pb.add(i);
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+        i += 1;
+    }
+    (dot, na, nb)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn hsum_wasm_f32x4(v: core::arch::wasm32::v128) -> f32 {
+    use core::arch::wasm32::*;
+    (f32x4_extract_lane::<0>(v) + f32x4_extract_lane::<1>(v))
+        + (f32x4_extract_lane::<2>(v) + f32x4_extract_lane::<3>(v))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[target_feature(enable = "simd128")]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn l2_squared_wasm_simd128(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::wasm32::*;
+
+    let n = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+
+    let mut acc0 = f32x4_splat(0.0);
+    let mut acc1 = f32x4_splat(0.0);
+    let mut acc2 = f32x4_splat(0.0);
+    let mut acc3 = f32x4_splat(0.0);
+
+    while i + 16 <= n {
+        let d0 = f32x4_sub(
+            v128_load(pa.add(i) as *const v128),
+            v128_load(pb.add(i) as *const v128),
+        );
+        acc0 = f32x4_add(acc0, f32x4_mul(d0, d0));
+
+        let d1 = f32x4_sub(
+            v128_load(pa.add(i + 4) as *const v128),
+            v128_load(pb.add(i + 4) as *const v128),
+        );
+        acc1 = f32x4_add(acc1, f32x4_mul(d1, d1));
+
+        let d2 = f32x4_sub(
+            v128_load(pa.add(i + 8) as *const v128),
+            v128_load(pb.add(i + 8) as *const v128),
+        );
+        acc2 = f32x4_add(acc2, f32x4_mul(d2, d2));
+
+        let d3 = f32x4_sub(
+            v128_load(pa.add(i + 12) as *const v128),
+            v128_load(pb.add(i + 12) as *const v128),
+        );
+        acc3 = f32x4_add(acc3, f32x4_mul(d3, d3));
+
+        i += 16;
+    }
+
+    let mut acc = f32x4_add(f32x4_add(acc0, acc1), f32x4_add(acc2, acc3));
+    while i + 4 <= n {
+        let d = f32x4_sub(
+            v128_load(pa.add(i) as *const v128),
+            v128_load(pb.add(i) as *const v128),
+        );
+        acc = f32x4_add(acc, f32x4_mul(d, d));
+        i += 4;
+    }
+
+    let mut total = hsum_wasm_f32x4(acc);
+    while i < n {
+        let d = *pa.add(i) - *pb.add(i);
+        total += d * d;
+        i += 1;
+    }
+    total
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[target_feature(enable = "simd128")]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn dot_wasm_simd128(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::wasm32::*;
+
+    let n = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+
+    let mut acc0 = f32x4_splat(0.0);
+    let mut acc1 = f32x4_splat(0.0);
+    let mut acc2 = f32x4_splat(0.0);
+    let mut acc3 = f32x4_splat(0.0);
+
+    while i + 16 <= n {
+        acc0 = f32x4_add(
+            acc0,
+            f32x4_mul(
+                v128_load(pa.add(i) as *const v128),
+                v128_load(pb.add(i) as *const v128),
+            ),
+        );
+        acc1 = f32x4_add(
+            acc1,
+            f32x4_mul(
+                v128_load(pa.add(i + 4) as *const v128),
+                v128_load(pb.add(i + 4) as *const v128),
+            ),
+        );
+        acc2 = f32x4_add(
+            acc2,
+            f32x4_mul(
+                v128_load(pa.add(i + 8) as *const v128),
+                v128_load(pb.add(i + 8) as *const v128),
+            ),
+        );
+        acc3 = f32x4_add(
+            acc3,
+            f32x4_mul(
+                v128_load(pa.add(i + 12) as *const v128),
+                v128_load(pb.add(i + 12) as *const v128),
+            ),
+        );
+        i += 16;
+    }
+
+    let mut acc = f32x4_add(f32x4_add(acc0, acc1), f32x4_add(acc2, acc3));
+    while i + 4 <= n {
+        acc = f32x4_add(
+            acc,
+            f32x4_mul(
+                v128_load(pa.add(i) as *const v128),
+                v128_load(pb.add(i) as *const v128),
+            ),
+        );
+        i += 4;
+    }
+
+    let mut total = hsum_wasm_f32x4(acc);
+    while i < n {
+        total += *pa.add(i) * *pb.add(i);
+        i += 1;
+    }
+    total
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[target_feature(enable = "simd128")]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn dot_and_norms_sq_wasm_simd128(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
+    use core::arch::wasm32::*;
+
+    let n = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+
+    let mut acc_ab = f32x4_splat(0.0);
+    let mut acc_aa = f32x4_splat(0.0);
+    let mut acc_bb = f32x4_splat(0.0);
+
+    while i + 4 <= n {
+        let va = v128_load(pa.add(i) as *const v128);
+        let vb = v128_load(pb.add(i) as *const v128);
+        acc_ab = f32x4_add(acc_ab, f32x4_mul(va, vb));
+        acc_aa = f32x4_add(acc_aa, f32x4_mul(va, va));
+        acc_bb = f32x4_add(acc_bb, f32x4_mul(vb, vb));
+        i += 4;
+    }
+
+    let mut dot = hsum_wasm_f32x4(acc_ab);
+    let mut na = hsum_wasm_f32x4(acc_aa);
+    let mut nb = hsum_wasm_f32x4(acc_bb);
 
     while i < n {
         let va = *pa.add(i);

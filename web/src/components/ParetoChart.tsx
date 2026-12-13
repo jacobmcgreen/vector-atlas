@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ALGORITHM_CONFIGS,
+  ALGORITHM_ORDER,
   type AlgorithmId,
   type BenchmarkSuite,
   type SweepPoint,
@@ -12,8 +13,6 @@ interface ParetoChartProps {
   benchmarks: BenchmarkSuite;
 }
 
-const ALG_ORDER: AlgorithmId[] = ['hnsw', 'vamana', 'ivf_pq', 'brute_force'];
-
 const SVG_W = 760;
 const SVG_H = 400;
 const PAD = { top: 26, right: 28, bottom: 48, left: 66 };
@@ -23,6 +22,8 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
     hnsw: true,
     vamana: true,
     ivf_pq: true,
+    sq8: true,
+    binary_quant: true,
     brute_force: true,
   });
   const [zoomRecall, setZoomRecall] = useState(true);
@@ -117,9 +118,9 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
     >
       <div className="mb-6 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
-          <div className="inline-flex items-center gap-2 font-mono text-xs uppercase tracking-wider text-sky-400">
+          <div className="inline-flex items-center gap-2 font-mono text-xs uppercase tracking-wider text-cyan-400">
             <TrendingUp className="h-3.5 w-3.5" />
-            Pareto Frontier Analysis
+            6-Index Pareto Frontier Analysis
           </div>
           <h2 className="mt-1 text-2xl font-semibold tracking-tight text-slate-100">
             Recall@10 vs. Throughput (QPS)
@@ -130,8 +131,8 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {ALG_ORDER.map((alg) => {
+        <div className="flex flex-wrap items-center gap-1.5">
+          {ALGORITHM_ORDER.map((alg) => {
             const cfg = ALGORITHM_CONFIGS[alg];
             const on = visibleAlgs[alg];
             return (
@@ -158,7 +159,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
           <button
             type="button"
             onClick={() => setZoomRecall((z) => !z)}
-            className="rounded-lg border border-slate-700/70 bg-slate-900/80 px-2.5 py-1.5 font-mono text-xs text-sky-300 transition hover:border-sky-400/50"
+            className="rounded-lg border border-slate-700/70 bg-slate-900/80 px-2.5 py-1.5 font-mono text-xs text-cyan-300 transition hover:border-cyan-400/50"
           >
             {zoomRecall ? 'Zoom: 0.5–1.0' : 'Full: 0.0–1.0'}
           </button>
@@ -172,9 +173,8 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
             viewBox={`0 0 ${SVG_W} ${SVG_H}`}
             className="h-auto w-full select-none"
             role="img"
-            aria-label="Recall at 10 versus Queries Per Second scatter plot"
+            aria-label="Recall at 10 versus Queries Per Second scatter plot across 6 ANN indexes"
           >
-            {/* Gridlines Y (log QPS) */}
             {yTicks.map((val) => {
               const y = toY(val);
               return (
@@ -201,7 +201,6 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
               );
             })}
 
-            {/* Gridlines X (Recall) */}
             {xTicks.map((val) => {
               const x = toX(val);
               return (
@@ -228,7 +227,6 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
               );
             })}
 
-            {/* Axes */}
             <line
               x1={PAD.left}
               y1={PAD.top}
@@ -244,7 +242,6 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
               stroke="rgba(148, 163, 184, 0.3)"
             />
 
-            {/* Axis labels */}
             <text
               x={PAD.left + plotW / 2}
               y={SVG_H - 10}
@@ -267,7 +264,6 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
               Throughput QPS (log₁₀ scale →)
             </text>
 
-            {/* Pareto frontier dashed envelope */}
             {frontierPath && (
               <path
                 d={frontierPath}
@@ -279,8 +275,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
               />
             )}
 
-            {/* Sweep curves per algorithm */}
-            {ALG_ORDER.map((alg) => {
+            {ALGORITHM_ORDER.map((alg) => {
               if (!visibleAlgs[alg]) return null;
               const cfg = ALGORITHM_CONFIGS[alg];
               const pts = benchmarks.points
@@ -321,7 +316,6 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
                         onClick={() => setSelectedPoint(pt)}
                         className="cursor-pointer"
                       >
-                        {/* Touch-friendly invisible hit target */}
                         <circle cx={cx} cy={cy} r={14} fill="transparent" />
                         {isSelected && (
                           <circle
@@ -387,7 +381,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
                 </div>
                 <div className="rounded-lg border border-slate-800 bg-[#090B10] p-3">
                   <div className="font-mono text-[10px] text-slate-500">Throughput</div>
-                  <div className="mt-0.5 font-mono text-xl font-semibold text-sky-300 tabular-nums">
+                  <div className="mt-0.5 font-mono text-xl font-semibold text-cyan-300 tabular-nums">
                     {Math.round(activePt.qps).toLocaleString()}
                     <span className="ml-1 text-xs text-slate-500">QPS</span>
                   </div>
@@ -421,7 +415,6 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
             </div>
           )}
 
-          {/* Quick sweep point pills */}
           <div className="border-t border-slate-800 pt-3">
             <div className="mb-2 font-mono text-[10px] uppercase tracking-wider text-slate-500">
               Pareto Frontier Configurations
@@ -439,7 +432,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({ benchmarks }) => {
                     onClick={() => setSelectedPoint(pt)}
                     className={`rounded-md border px-2 py-1 font-mono text-[11px] transition ${
                       isSel
-                        ? 'border-sky-400/60 bg-sky-500/15 text-slate-100'
+                        ? 'border-cyan-400/60 bg-cyan-500/15 text-slate-100'
                         : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:text-slate-200'
                     }`}
                   >

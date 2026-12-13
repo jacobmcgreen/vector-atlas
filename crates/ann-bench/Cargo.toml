@@ -8,6 +8,7 @@ license.workspace = true
 ann-core.workspace = true
 ann-hnsw.workspace = true
 ann-ivfpq.workspace = true
+ann-quant.workspace = true
 ann-vamana.workspace = true
 serde.workspace = true
 serde_json.workspace = true

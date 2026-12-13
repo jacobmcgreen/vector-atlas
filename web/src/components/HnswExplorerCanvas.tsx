@@ -1,11 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
+  ALGORITHM_CONFIGS,
   STEP_KIND_META,
   type AlgorithmId,
   type Dataset3D,
+  type ExplorerMode,
+  type FilterTraceResult,
   type GraphTopology,
+  type HnswBuildStage,
+  type RaceResult,
   type SearchTrace,
+  type VamanaPruneDiff,
+  type VoronoiCentroid,
 } from '../types/contracts';
 import { CLUSTER_CATALOG } from '../engine/fallbackData';
 import {
@@ -20,13 +27,23 @@ import {
 import { RotateCcw, Layers } from 'lucide-react';
 
 interface HnswExplorerCanvasProps {
+  mode: ExplorerMode;
   dataset: Dataset3D;
   topology: GraphTopology;
   trace: SearchTrace;
   algorithm: AlgorithmId;
-  queryId: number;
+  queryId: number | null;
+  queryCoord: [number, number, number];
   currentStep: number;
   visibleLayers: boolean[];
+  voronoiCentroids: VoronoiCentroid[];
+  raceResult?: RaceResult | null;
+  raceStep?: number;
+  filterResult?: FilterTraceResult | null;
+  buildLabKind?: 'vamana' | 'hnsw';
+  vamanaPass?: 1 | 2;
+  vamanaPruneDiff?: VamanaPruneDiff | null;
+  hnswBuildStage?: HnswBuildStage | null;
   onSelectNode: (nodeId: number) => void;
   focusNodeTrigger?: { id: number; seq: number } | null;
 }
@@ -52,8 +69,8 @@ interface DatasetScale {
 
 const LAYER_SPACING = 2.15;
 const CLUSTER_PALETTE = [
-  '#38BDF8',
   '#22D3EE',
+  '#38BDF8',
   '#34D399',
   '#818CF8',
   '#A78BFA',
@@ -62,8 +79,8 @@ const CLUSTER_PALETTE = [
   '#F59E0B',
   '#FB923C',
   '#4ADE80',
+  '#FB7185',
   '#E879F9',
-  '#60A5FA',
 ];
 
 export function computeDatasetScale(dataset: Dataset3D): DatasetScale {
@@ -73,7 +90,6 @@ export function computeDatasetScale(dataset: Dataset3D): DatasetScale {
     maxXZ = Math.max(maxXZ, Math.abs(x), Math.abs(z));
     maxY = Math.max(maxY, Math.abs(y));
   }
-  // Map dataset coordinates snugly inside [-5.5, +5.5] on XZ and [-0.35, +0.35] intra-layer Y
   return {
     xzScale: 5.5 / maxXZ,
     yReliefScale: 0.35 / maxY,
@@ -85,6 +101,20 @@ export function getLayerY(layer: number, maxLayer: number): number {
   return (layer - effectiveMax * 0.42) * LAYER_SPACING;
 }
 
+export function coordToWorld(
+  coord: [number, number, number],
+  maxLayer: number,
+  scale: DatasetScale,
+  layer: number
+): THREE.Vector3 {
+  const baseY = getLayerY(layer, maxLayer);
+  return new THREE.Vector3(
+    coord[0] * scale.xzScale,
+    baseY + coord[1] * scale.yReliefScale,
+    coord[2] * scale.xzScale
+  );
+}
+
 export function getNodePosition(
   dataset: Dataset3D,
   topology: GraphTopology,
@@ -93,34 +123,56 @@ export function getNodePosition(
   layer: number
 ): THREE.Vector3 {
   const c = dataset.coords3d[nodeId] ?? [0, 0, 0];
-  const baseY = getLayerY(layer, topology.max_layer);
-  return new THREE.Vector3(
-    c[0] * scale.xzScale,
-    baseY + c[1] * scale.yReliefScale,
-    c[2] * scale.xzScale
-  );
+  return coordToWorld(c, topology.max_layer, scale, layer);
 }
 
 function getClusterColorHex(clusterId: number): number {
-  const hexStr = CLUSTER_PALETTE[Math.abs(clusterId) % CLUSTER_PALETTE.length] ?? '#38BDF8';
+  const hexStr = CLUSTER_PALETTE[Math.abs(clusterId) % CLUSTER_PALETTE.length] ?? '#22D3EE';
   return new THREE.Color(hexStr).getHex();
 }
 
 function getClusterDisplayName(dataset: Dataset3D, clusterId: number): string {
+  if (Array.isArray(dataset.cluster_names) && dataset.cluster_names[clusterId]) {
+    return dataset.cluster_names[clusterId];
+  }
   if (dataset.name.includes('fallback')) {
     return CLUSTER_CATALOG[clusterId % CLUSTER_CATALOG.length]?.name ?? `Cluster ${clusterId + 1}`;
   }
   return `Semantic Cluster #${clusterId + 1}`;
 }
 
+function disposeGroupChildren(group: THREE.Group): void {
+  while (group.children.length > 0) {
+    const child = group.children[0];
+    group.remove(child);
+    child.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.geometry) mesh.geometry.dispose();
+      const mat = mesh.material;
+      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+      else if (mat) mat.dispose();
+    });
+  }
+}
+
 export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
+  mode,
   dataset,
   topology,
   trace,
   algorithm,
   queryId,
+  queryCoord,
   currentStep,
   visibleLayers,
+  voronoiCentroids,
+  raceResult,
+  raceStep = 0,
+  filterResult,
+  buildLabKind = 'vamana',
+  vamanaPass = 2,
+  vamanaPruneDiff,
+  hnswBuildStage,
   onSelectNode,
   focusNodeTrigger,
 }) => {
@@ -130,11 +182,10 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
 
   const scale = useMemo(() => computeDatasetScale(dataset), [dataset]);
 
-  // Adaptive GPU point budget based on hardware capability
   const maxRenderedNodes = useMemo(() => {
     const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
-    if (cores <= 2) return 650;
-    if (cores <= 4) return 1400;
+    if (cores <= 2) return 750;
+    if (cores <= 4) return 1500;
     return 3000;
   }, []);
 
@@ -147,42 +198,32 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
     for (let i = 0; i < maxRenderedNodes; i++) {
       ids.add(Math.min(dataset.count - 1, Math.floor(i * stride)));
     }
-    ids.add(queryId);
+    if (queryId !== null) ids.add(queryId);
     ids.add(trace.entry_node);
     for (const s of trace.steps) {
       ids.add(s.to_node);
       if (s.from_node !== null) ids.add(s.from_node);
     }
     for (const r of trace.results) ids.add(r.id);
+    if (filterResult) {
+      for (const b of filterResult.bridgeNodes) ids.add(b);
+      for (const r of filterResult.trace.results) ids.add(r.id);
+    }
     return Array.from(ids);
-  }, [dataset.count, maxRenderedNodes, queryId, trace]);
+  }, [dataset.count, maxRenderedNodes, queryId, trace, filterResult]);
 
   const stateRef = useRef({
     dataset,
     topology,
     scale,
-    trace,
-    algorithm,
-    queryId,
-    currentStep,
-    visibleLayers,
     onSelectNode,
   });
-  stateRef.current = {
-    dataset,
-    topology,
-    scale,
-    trace,
-    algorithm,
-    queryId,
-    currentStep,
-    visibleLayers,
-    onSelectNode,
-  };
+  stateRef.current = { dataset, topology, scale, onSelectNode };
 
   const cameraControlRef = useRef<{
     reset: () => void;
     focusNode: (nodeId: number, layer: number) => void;
+    focusCoord: (coord: [number, number, number]) => void;
   } | null>(null);
 
   useEffect(() => {
@@ -194,13 +235,20 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
     scene: THREE.Scene;
     instancedMesh: THREE.InstancedMesh | null;
     instanceRefs: InstanceRef[];
+    staticGroup: THREE.Group;
     traversalGroup: THREE.Group;
-    queryBeacon: THREE.Mesh;
+    queryBeaconGroup: THREE.Group;
     activePulse: THREE.Mesh;
     pulseRing: THREE.Mesh;
     pulseTarget: THREE.Vector3;
     pulsePosSpring: ReturnType<typeof createSpring3D>;
     lastStepForPulse: number;
+    racePulses: Record<'hnsw' | 'vamana' | 'ivf_pq', {
+      mesh: THREE.Mesh;
+      spring: ReturnType<typeof createSpring3D>;
+      target: THREE.Vector3;
+      active: boolean;
+    }>;
   } | null>(null);
 
   useEffect(() => {
@@ -238,7 +286,7 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.fog = new THREE.FogExp2(0x090b10, 0.02);
+    scene.fog = new THREE.FogExp2(0x090b10, 0.018);
 
     const camera = new THREE.PerspectiveCamera(
       46,
@@ -247,34 +295,51 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
       160
     );
 
-    const ambient = new THREE.AmbientLight(0xdbeafe, 0.92);
+    const ambient = new THREE.AmbientLight(0xdbeafe, 0.94);
     scene.add(ambient);
-    const keyLight = new THREE.DirectionalLight(0x38bdf8, 1.3);
+    const keyLight = new THREE.DirectionalLight(0x22d3ee, 1.3);
     keyLight.position.set(10, 16, 12);
     scene.add(keyLight);
-    const rimLight = new THREE.DirectionalLight(0xa78bfa, 0.7);
+    const rimLight = new THREE.DirectionalLight(0xa78bfa, 0.72);
     rimLight.position.set(-12, -8, -10);
     scene.add(rimLight);
+
+    const staticGroup = new THREE.Group();
+    scene.add(staticGroup);
 
     const traversalGroup = new THREE.Group();
     scene.add(traversalGroup);
 
-    const queryBeacon = new THREE.Mesh(
+    // Query Star / Beacon
+    const queryBeaconGroup = new THREE.Group();
+    const starCore = new THREE.Mesh(
       new THREE.OctahedronGeometry(0.24, 0),
       new THREE.MeshBasicMaterial({ color: 0xf8fafc })
     );
-    scene.add(queryBeacon);
+    const starHalo = new THREE.Mesh(
+      new THREE.RingGeometry(0.32, 0.39, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0x22d3ee,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+      })
+    );
+    starHalo.rotation.x = Math.PI / 2;
+    queryBeaconGroup.add(starCore);
+    queryBeaconGroup.add(starHalo);
+    scene.add(queryBeaconGroup);
 
     const activePulse = new THREE.Mesh(
-      new THREE.SphereGeometry(0.19, 16, 16),
-      new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+      new THREE.SphereGeometry(0.18, 16, 16),
+      new THREE.MeshBasicMaterial({ color: 0x22d3ee })
     );
     scene.add(activePulse);
 
     const pulseRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.26, 0.34, 32),
+      new THREE.RingGeometry(0.25, 0.34, 32),
       new THREE.MeshBasicMaterial({
-        color: 0x38bdf8,
+        color: 0x22d3ee,
         side: THREE.DoubleSide,
         transparent: true,
         opacity: 0.9,
@@ -282,17 +347,40 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
     );
     scene.add(pulseRing);
 
+    const makeRacePulse = (hex: number) => {
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.17, 14, 14),
+        new THREE.MeshBasicMaterial({ color: hex })
+      );
+      mesh.visible = false;
+      scene.add(mesh);
+      return {
+        mesh,
+        spring: createSpring3D(0, 0, 0),
+        target: new THREE.Vector3(0, 0, 0),
+        active: false,
+      };
+    };
+
+    const racePulses = {
+      hnsw: makeRacePulse(ALGORITHM_CONFIGS.hnsw.accentHex),
+      vamana: makeRacePulse(ALGORITHM_CONFIGS.vamana.accentHex),
+      ivf_pq: makeRacePulse(ALGORITHM_CONFIGS.ivf_pq.accentHex),
+    };
+
     sceneObjectsRef.current = {
       scene,
       instancedMesh: null,
       instanceRefs: [],
+      staticGroup,
       traversalGroup,
-      queryBeacon,
+      queryBeaconGroup,
       activePulse,
       pulseRing,
       pulseTarget: new THREE.Vector3(0, 0, 0),
       pulsePosSpring: createSpring3D(0, 0, 0),
       lastStepForPulse: -1,
+      racePulses,
     };
 
     const defaultTheta = 0.62;
@@ -302,7 +390,7 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
     const thetaSpring = createSpring1D(defaultTheta);
     const phiSpring = createSpring1D(defaultPhi);
     const radiusSpring = createSpring1D(defaultRadius);
-    const targetSpring = createSpring3D(0, 0.3, 0);
+    const targetSpring = createSpring3D(0, 0.25, 0);
     const parallaxX = createSpring1D(0);
     const parallaxY = createSpring1D(0);
 
@@ -320,7 +408,7 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
         thetaSpring.target = defaultTheta;
         phiSpring.target = defaultPhi;
         radiusSpring.target = defaultRadius;
-        setSpring3DTarget(targetSpring, 0, 0.3, 0);
+        setSpring3DTarget(targetSpring, 0, 0.25, 0);
         orbitVelTheta = 0;
         orbitVelPhi = 0;
       },
@@ -329,6 +417,11 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
         const pos = getNodePosition(ds, topo, sc, nodeId, layer);
         setSpring3DTarget(targetSpring, pos.x * 0.45, pos.y * 0.55, pos.z * 0.45);
         radiusSpring.target = Math.max(8.5, Math.min(radiusSpring.target, 12.2));
+      },
+      focusCoord: (coord: [number, number, number]) => {
+        const { topology: topo, scale: sc } = stateRef.current;
+        const pos = coordToWorld(coord, topo.max_layer, sc, 0);
+        setSpring3DTarget(targetSpring, pos.x * 0.42, pos.y * 0.45, pos.z * 0.42);
       },
     };
 
@@ -524,7 +617,19 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
         objs.activePulse.position.set(px, py, pz);
         objs.pulseRing.position.set(px, py, pz);
         objs.pulseRing.lookAt(camera.position);
-        objs.queryBeacon.rotation.y += reduced ? 0 : dt * 0.9;
+        if (!reduced) {
+          objs.queryBeaconGroup.children[0].rotation.y += dt * 0.9;
+        }
+
+        for (const key of ['hnsw', 'vamana', 'ivf_pq'] as const) {
+          const rp = objs.racePulses[key];
+          if (rp.active) {
+            const [rx, ry, rz] = reduced
+              ? [rp.target.x, rp.target.y, rp.target.z]
+              : stepSpring3D(rp.spring, dt, 240, 24);
+            rp.mesh.position.set(rx, ry, rz);
+          }
+        }
       }
 
       renderer.render(scene, camera);
@@ -545,33 +650,38 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
     };
   }, []);
 
-  const staticGroupRef = useRef<THREE.Group | null>(null);
-
+  // Build static graph structure (layer planes, base edges, instanced spheres)
   useEffect(() => {
     const objs = sceneObjectsRef.current;
     if (!objs) return;
 
-    if (staticGroupRef.current) {
-      objs.scene.remove(staticGroupRef.current);
-      staticGroupRef.current.traverse((child) => {
-        if ((child as THREE.Mesh).geometry) (child as THREE.Mesh).geometry.dispose();
-        const mat = (child as THREE.Mesh).material;
-        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-        else if (mat) mat.dispose();
-      });
-    }
+    disposeGroupChildren(objs.staticGroup);
 
-    const group = new THREE.Group();
-    staticGroupRef.current = group;
+    const group = objs.staticGroup;
+    const isHnswView =
+      mode === 'race' ||
+      mode === 'filter_lab' ||
+      (mode === 'build_lab' && buildLabKind === 'hnsw') ||
+      ((mode === 'explore' || mode === 'byo') && algorithm === 'hnsw');
 
-    const maxLayer = topology.max_layer;
-    const isMultiLayer = algorithm === 'hnsw' && maxLayer > 0;
+    const effectiveTopology =
+      mode === 'build_lab' && buildLabKind === 'hnsw' && hnswBuildStage
+        ? {
+            max_layer: hnswBuildStage.max_layer,
+            entry_node: topology.entry_node,
+            node_max_layer: topology.node_max_layer,
+            layer_edges: [hnswBuildStage.edges_l0, ...hnswBuildStage.edges_upper],
+          }
+        : topology;
+
+    const maxLayer = effectiveTopology.max_layer;
+    const isMultiLayer = isHnswView && maxLayer > 0;
     const activeMaxLayer = isMultiLayer ? maxLayer : 0;
 
     // 1. Translucent layer planes + hairline grids
     for (let l = 0; l <= activeMaxLayer; l++) {
       if (!visibleLayers[l]) continue;
-      const y = getLayerY(l, maxLayer);
+      const y = getLayerY(l, topology.max_layer);
       const planeSize = l === 0 ? 12.6 : Math.max(8.4, 12.6 - l * 1.1);
 
       const planeGeo = new THREE.PlaneGeometry(planeSize, planeSize);
@@ -589,7 +699,7 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
 
       const borderGeo = new THREE.EdgesGeometry(planeGeo);
       const borderMat = new THREE.LineBasicMaterial({
-        color: l === activeMaxLayer && isMultiLayer ? 0x38bdf8 : 0x334155,
+        color: l === activeMaxLayer && isMultiLayer ? 0x22d3ee : 0x334155,
         transparent: true,
         opacity: l === 0 ? 0.42 : 0.55,
       });
@@ -608,11 +718,19 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
       group.add(grid);
     }
 
-    // 2. Vertical skip-connection pillars for promoted nodes (HNSW only)
+    const activeNodeLimit =
+      mode === 'build_lab' && buildLabKind === 'hnsw' && hnswBuildStage
+        ? hnswBuildStage.node_count
+        : dataset.count;
+
+    const visibleNodeIds = renderNodeIds.filter((id) => id < activeNodeLimit);
+    const renderedSet = new Set(visibleNodeIds);
+
+    // 2. Vertical skip-connection pillars for promoted nodes (multi-layer views)
     if (isMultiLayer) {
       const pillarPositions: number[] = [];
-      for (const id of renderNodeIds) {
-        const nodeMax = topology.node_max_layer[id] ?? 0;
+      for (const id of visibleNodeIds) {
+        const nodeMax = Math.min(activeMaxLayer, effectiveTopology.node_max_layer[id] ?? 0);
         if (nodeMax >= 1) {
           const p0 = getNodePosition(dataset, topology, scale, id, 0);
           const pTop = getNodePosition(dataset, topology, scale, id, nodeMax);
@@ -626,47 +744,79 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
           new THREE.Float32BufferAttribute(pillarPositions, 3)
         );
         const pillarMat = new THREE.LineBasicMaterial({
-          color: 0x38bdf8,
+          color: 0x22d3ee,
           transparent: true,
-          opacity: 0.2,
+          opacity: 0.18,
         });
         group.add(new THREE.LineSegments(pillarGeo, pillarMat));
       }
     }
 
-    // 3. Layer edges
-    const renderedSet = new Set(renderNodeIds);
-    for (let l = 0; l <= activeMaxLayer; l++) {
-      if (!visibleLayers[l]) continue;
-      const edges = topology.layer_edges[l] ?? [];
-      const edgePositions: number[] = [];
-      const maxEdgesForLayer = l === 0 ? 1800 : 900;
-      const stride = edges.length > maxEdgesForLayer ? Math.ceil(edges.length / maxEdgesForLayer) : 1;
+    // 3. Base Edges (or Build Lab Vamana Prune Diff edges)
+    if (mode === 'build_lab' && buildLabKind === 'vamana' && vamanaPruneDiff) {
+      const addEdgeLines = (edges: [number, number][], hex: number, opacity: number, limit = 1400) => {
+        const pos: number[] = [];
+        const stride = edges.length > limit ? Math.ceil(edges.length / limit) : 1;
+        for (let i = 0; i < edges.length; i += stride) {
+          const [u, v] = edges[i];
+          if (!renderedSet.has(u) || !renderedSet.has(v)) continue;
+          const pu = getNodePosition(dataset, topology, scale, u, 0);
+          const pv = getNodePosition(dataset, topology, scale, v, 0);
+          pos.push(pu.x, pu.y, pu.z, pv.x, pv.y, pv.z);
+        }
+        if (pos.length > 0) {
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+          const mat = new THREE.LineBasicMaterial({
+            color: hex,
+            transparent: true,
+            opacity,
+          });
+          group.add(new THREE.LineSegments(geo, mat));
+        }
+      };
 
-      for (let i = 0; i < edges.length; i += stride) {
-        const [u, v] = edges[i];
-        if (!renderedSet.has(u) || !renderedSet.has(v)) continue;
-        const pu = getNodePosition(dataset, topology, scale, u, l);
-        const pv = getNodePosition(dataset, topology, scale, v, l);
-        edgePositions.push(pu.x, pu.y, pu.z, pv.x, pv.y, pv.z);
+      if (vamanaPass === 1) {
+        addEdgeLines(vamanaPruneDiff.pass1_edges, 0x38bdf8, 0.34);
+      } else {
+        addEdgeLines(vamanaPruneDiff.pass2_edges, 0x475569, 0.16);
+        addEdgeLines(vamanaPruneDiff.pruned_edges, 0xfb7185, 0.58, 900);
+        addEdgeLines(vamanaPruneDiff.added_edges, 0x34d399, 0.78, 900);
       }
+    } else {
+      for (let l = 0; l <= activeMaxLayer; l++) {
+        if (!visibleLayers[l]) continue;
+        const edges = effectiveTopology.layer_edges[l] ?? [];
+        const edgePositions: number[] = [];
+        const maxEdgesForLayer = l === 0 ? 1800 : 900;
+        const stride = edges.length > maxEdgesForLayer ? Math.ceil(edges.length / maxEdgesForLayer) : 1;
 
-      if (edgePositions.length > 0) {
-        const geo = new THREE.BufferGeometry();
-        geo.setAttribute('position', new THREE.Float32BufferAttribute(edgePositions, 3));
-        const mat = new THREE.LineBasicMaterial({
-          color:
-            algorithm === 'vamana'
-              ? 0xd97706
+        for (let i = 0; i < edges.length; i += stride) {
+          const [u, v] = edges[i];
+          if (!renderedSet.has(u) || !renderedSet.has(v)) continue;
+          const pu = getNodePosition(dataset, topology, scale, u, l);
+          const pv = getNodePosition(dataset, topology, scale, v, l);
+          edgePositions.push(pu.x, pu.y, pu.z, pv.x, pv.y, pv.z);
+        }
+
+        if (edgePositions.length > 0) {
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute('position', new THREE.Float32BufferAttribute(edgePositions, 3));
+          const edgeColor =
+            algorithm === 'vamana' && mode === 'explore'
+              ? 0x34d399
               : l === 0
               ? 0x334155
               : l === 1
               ? 0x0284c7
-              : 0x38bdf8,
-          transparent: true,
-          opacity: l === 0 ? 0.14 : l === 1 ? 0.28 : 0.45,
-        });
-        group.add(new THREE.LineSegments(geo, mat));
+              : 0x22d3ee;
+          const mat = new THREE.LineBasicMaterial({
+            color: edgeColor,
+            transparent: true,
+            opacity: l === 0 ? 0.15 : l === 1 ? 0.3 : 0.48,
+          });
+          group.add(new THREE.LineSegments(geo, mat));
+        }
       }
     }
 
@@ -674,8 +824,8 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
     const instanceRefs: InstanceRef[] = [];
     for (let l = 0; l <= activeMaxLayer; l++) {
       if (!visibleLayers[l]) continue;
-      for (const id of renderNodeIds) {
-        const nodeMax = isMultiLayer ? topology.node_max_layer[id] ?? 0 : 0;
+      for (const id of visibleNodeIds) {
+        const nodeMax = isMultiLayer ? effectiveTopology.node_max_layer[id] ?? 0 : 0;
         if (nodeMax >= l) {
           instanceRefs.push({ nodeId: id, layer: l });
         }
@@ -709,121 +859,303 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
     if (instancedMesh.instanceColor) instancedMesh.instanceColor.needsUpdate = true;
 
     group.add(instancedMesh);
-    objs.scene.add(group);
     objs.instancedMesh = instancedMesh;
     objs.instanceRefs = instanceRefs;
-  }, [dataset, topology, scale, algorithm, visibleLayers, renderNodeIds]);
+  }, [
+    mode,
+    dataset,
+    topology,
+    scale,
+    algorithm,
+    visibleLayers,
+    renderNodeIds,
+    buildLabKind,
+    vamanaPass,
+    vamanaPruneDiff,
+    hnswBuildStage,
+  ]);
 
+  // Dynamic traversal, Query Star rays, Voronoi spheres, Race paths, Filter highlights
   useEffect(() => {
     const objs = sceneObjectsRef.current;
     if (!objs) return;
 
-    const { traversalGroup, instancedMesh, instanceRefs, queryBeacon, activePulse, pulseRing } =
-      objs;
+    const {
+      traversalGroup,
+      instancedMesh,
+      instanceRefs,
+      queryBeaconGroup,
+      activePulse,
+      pulseRing,
+      racePulses,
+    } = objs;
 
-    while (traversalGroup.children.length > 0) {
-      const child = traversalGroup.children[0];
-      traversalGroup.remove(child);
-      if ((child as THREE.Mesh).geometry) (child as THREE.Mesh).geometry.dispose();
-      const mat = (child as THREE.Mesh).material;
-      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-      else if (mat) mat.dispose();
+    disposeGroupChildren(traversalGroup);
+
+    const isBuildLab = mode === 'build_lab';
+    queryBeaconGroup.visible = !isBuildLab;
+
+    // Position glowing 3D Query Star/Beacon at queryCoord
+    const qWorld = coordToWorld(queryCoord, topology.max_layer, scale, 0);
+    queryBeaconGroup.position.set(qWorld.x, qWorld.y + 0.34, qWorld.z);
+
+    // Helper for drawing a luminous cylinder beam
+    const addBeam = (from: THREE.Vector3, to: THREE.Vector3, hex: number, radius: number, opacity: number) => {
+      const dir = new THREE.Vector3().subVectors(to, from);
+      const len = dir.length();
+      if (len < 0.001) return;
+      const cylGeo = new THREE.CylinderGeometry(radius, radius, len, 8, 1);
+      const cylMat = new THREE.MeshBasicMaterial({
+        color: hex,
+        transparent: true,
+        opacity,
+      });
+      const beam = new THREE.Mesh(cylGeo, cylMat);
+      beam.position.copy(from).addScaledVector(dir, 0.5);
+      beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+      traversalGroup.add(beam);
+    };
+
+    // Hide race pulses unless in race mode
+    for (const key of ['hnsw', 'vamana', 'ivf_pq'] as const) {
+      racePulses[key].mesh.visible = false;
+      racePulses[key].active = false;
     }
-
-    const isMultiLayer = algorithm === 'hnsw' && topology.max_layer > 0;
-    const clampedStep = Math.max(0, Math.min(trace.steps.length - 1, currentStep));
-    const activeSteps = trace.steps.slice(0, clampedStep + 1);
-    const currentTraceStep = trace.steps[clampedStep];
 
     const visitedNodes = new Set<number>();
     const resultNodes = new Set<number>();
     const prunedNodes = new Set<number>();
+    const bridgeNodes = new Set<number>();
 
-    for (const st of activeSteps) {
-      visitedNodes.add(st.to_node);
-      if (st.from_node !== null) visitedNodes.add(st.from_node);
-      if (st.kind === 'result') resultNodes.add(st.to_node);
-      if (st.kind === 'prune') prunedNodes.add(st.to_node);
-    }
-
-    const qPos = getNodePosition(dataset, topology, scale, queryId, 0);
-    queryBeacon.position.set(qPos.x, qPos.y + 0.34, qPos.z);
-
-    let prevLayer = trace.max_layer;
-    const beamPoints: { from: THREE.Vector3; to: THREE.Vector3; hex: number; isCurrent: boolean }[] =
-      [];
-
-    for (let i = 0; i < activeSteps.length; i++) {
-      const st = activeSteps[i];
-      const stepLayer = isMultiLayer ? Math.min(topology.max_layer, st.layer) : 0;
-      const meta = STEP_KIND_META[st.kind];
-      const isCurrent = i === activeSteps.length - 1;
-
-      if (st.from_node !== null && (isCurrent || st.kind !== 'evaluate')) {
-        const fromLayer = st.kind === 'layer_descend' ? prevLayer : stepLayer;
-        const pFrom = getNodePosition(dataset, topology, scale, st.from_node, fromLayer);
-        const pTo = getNodePosition(dataset, topology, scale, st.to_node, stepLayer);
-        beamPoints.push({
-          from: pFrom,
-          to: pTo,
-          hex: meta.hex,
-          isCurrent,
-        });
-      }
-      prevLayer = stepLayer;
-    }
-
-    for (const seg of beamPoints) {
-      const dir = new THREE.Vector3().subVectors(seg.to, seg.from);
-      const len = dir.length();
-      if (len < 0.001) continue;
-
-      const radius = seg.isCurrent ? 0.042 : 0.022;
-      const cylGeo = new THREE.CylinderGeometry(radius, radius, len, 8, 1);
-      const cylMat = new THREE.MeshBasicMaterial({
-        color: seg.hex,
-        transparent: true,
-        opacity: seg.isCurrent ? 0.96 : 0.62,
-      });
-      const beam = new THREE.Mesh(cylGeo, cylMat);
-      beam.position.copy(seg.from).addScaledVector(dir, 0.5);
-      beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
-      traversalGroup.add(beam);
-    }
-
-    if (currentTraceStep) {
-      const pulseLayer = isMultiLayer
-        ? Math.min(topology.max_layer, currentTraceStep.layer)
-        : 0;
-      const targetPos = getNodePosition(
-        dataset,
-        topology,
-        scale,
-        currentTraceStep.to_node,
-        pulseLayer
-      );
-      const stepHex = STEP_KIND_META[currentTraceStep.kind].hex;
-      (activePulse.material as THREE.MeshBasicMaterial).color.setHex(stepHex);
-      (pulseRing.material as THREE.MeshBasicMaterial).color.setHex(stepHex);
-
-      objs.pulseTarget.copy(targetPos);
-      if (objs.lastStepForPulse === -1) {
-        snapSpring3D(objs.pulsePosSpring, targetPos.x, targetPos.y, targetPos.z);
-      } else {
-        setSpring3DTarget(objs.pulsePosSpring, targetPos.x, targetPos.y, targetPos.z);
-      }
-      objs.lastStepForPulse = clampedStep;
-      activePulse.visible = true;
-      pulseRing.visible = true;
-    } else {
+    if (mode === 'race' && raceResult) {
       activePulse.visible = false;
       pulseRing.visible = false;
+
+      const racers: {
+        key: 'hnsw' | 'vamana' | 'ivf_pq';
+        trace: SearchTrace;
+        color: number;
+        multiLayer: boolean;
+      }[] = [
+        {
+          key: 'hnsw',
+          trace: raceResult.hnsw,
+          color: ALGORITHM_CONFIGS.hnsw.accentHex,
+          multiLayer: topology.max_layer > 0,
+        },
+        {
+          key: 'vamana',
+          trace: raceResult.vamana,
+          color: ALGORITHM_CONFIGS.vamana.accentHex,
+          multiLayer: false,
+        },
+        {
+          key: 'ivf_pq',
+          trace: raceResult.ivf_pq,
+          color: ALGORITHM_CONFIGS.ivf_pq.accentHex,
+          multiLayer: false,
+        },
+      ];
+
+      for (const racer of racers) {
+        const steps = racer.trace.steps;
+        if (steps.length === 0) continue;
+        const clamped = Math.max(0, Math.min(steps.length - 1, raceStep));
+        const activeSteps = steps.slice(0, clamped + 1);
+
+        let prevLayer = racer.trace.max_layer;
+        for (let i = 0; i < activeSteps.length; i++) {
+          const st = activeSteps[i];
+          const stepLayer = racer.multiLayer ? Math.min(topology.max_layer, st.layer) : 0;
+          visitedNodes.add(st.to_node);
+          if (st.from_node !== null) visitedNodes.add(st.from_node);
+          if (st.kind === 'result') resultNodes.add(st.to_node);
+
+          if (st.from_node !== null && (i === activeSteps.length - 1 || st.kind !== 'evaluate')) {
+            const fromLayer = st.kind === 'layer_descend' ? prevLayer : stepLayer;
+            const pFrom = getNodePosition(dataset, topology, scale, st.from_node, fromLayer);
+            const pTo = getNodePosition(dataset, topology, scale, st.to_node, stepLayer);
+            addBeam(pFrom, pTo, racer.color, i === activeSteps.length - 1 ? 0.036 : 0.02, i === activeSteps.length - 1 ? 0.95 : 0.58);
+          }
+          prevLayer = stepLayer;
+        }
+
+        const headStep = activeSteps[activeSteps.length - 1];
+        const headLayer = racer.multiLayer ? Math.min(topology.max_layer, headStep.layer) : 0;
+        const headPos = getNodePosition(dataset, topology, scale, headStep.to_node, headLayer);
+        const rp = racePulses[racer.key];
+        rp.target.copy(headPos);
+        setSpring3DTarget(rp.spring, headPos.x, headPos.y, headPos.z);
+        rp.active = true;
+        rp.mesh.visible = true;
+      }
+
+      // Draw subtle rays from Query Star to HNSW top-10 results when near end of race
+      const maxRaceSteps = Math.max(
+        raceResult.hnsw.steps.length,
+        raceResult.vamana.steps.length,
+        raceResult.ivf_pq.steps.length
+      );
+      if (raceStep >= Math.max(1, maxRaceSteps - 3)) {
+        for (const r of raceResult.hnsw.results.slice(0, 10)) {
+          const p = getNodePosition(dataset, topology, scale, r.id, 0);
+          addBeam(queryBeaconGroup.position, p, 0xf8fafc, 0.008, 0.28);
+        }
+      }
+    } else if (isBuildLab) {
+      activePulse.visible = false;
+      pulseRing.visible = false;
+    } else {
+      const activeTrace = mode === 'filter_lab' && filterResult ? filterResult.trace : trace;
+      const isMultiLayer =
+        (algorithm === 'hnsw' || mode === 'filter_lab') && topology.max_layer > 0;
+      const clampedStep = Math.max(0, Math.min(activeTrace.steps.length - 1, currentStep));
+      const activeSteps = activeTrace.steps.slice(0, clampedStep + 1);
+      const currentTraceStep = activeTrace.steps[clampedStep];
+
+      const probedClusterAnchors = new Set<number>();
+      for (const st of activeSteps) {
+        visitedNodes.add(st.to_node);
+        if (st.from_node !== null) visitedNodes.add(st.from_node);
+        if (st.kind === 'result') resultNodes.add(st.to_node);
+        if (st.kind === 'prune') prunedNodes.add(st.to_node);
+        if (st.kind === 'cluster_probe' && voronoiCentroids.length > 0) {
+          const repCoord = dataset.coords3d[st.to_node] ?? [0, 0, 0];
+          let nearestId = voronoiCentroids[0].id;
+          let nearestDist = Number.POSITIVE_INFINITY;
+          for (const vc of voronoiCentroids) {
+            const d = Math.hypot(
+              repCoord[0] - vc.coord3d[0],
+              repCoord[1] - vc.coord3d[1],
+              repCoord[2] - vc.coord3d[2]
+            );
+            if (d < nearestDist) {
+              nearestDist = d;
+              nearestId = vc.id;
+            }
+          }
+          probedClusterAnchors.add(nearestId);
+        }
+      }
+
+      if (mode === 'filter_lab' && filterResult) {
+        for (const b of filterResult.bridgeNodes) {
+          bridgeNodes.add(b);
+        }
+        for (const r of filterResult.trace.results) {
+          resultNodes.add(r.id);
+        }
+      }
+
+      // Translucent 3D Voronoi cluster spheres when IVF-PQ is selected
+      if ((mode === 'explore' || mode === 'byo') && algorithm === 'ivf_pq') {
+        const y0 = getLayerY(0, topology.max_layer);
+        for (const vc of voronoiCentroids) {
+          const isProbed = probedClusterAnchors.has(vc.id);
+          const centerWorld = coordToWorld(vc.coord3d, topology.max_layer, scale, 0);
+          centerWorld.y = y0 + vc.coord3d[1] * scale.yReliefScale;
+          const worldRadius = Math.max(0.55, Math.min(2.6, vc.radius * scale.xzScale * 0.72));
+
+          const sphereGeo = new THREE.SphereGeometry(worldRadius, 20, 16);
+          const sphereMat = new THREE.MeshBasicMaterial({
+            color: isProbed ? 0xf59e0b : 0x334155,
+            transparent: true,
+            opacity: isProbed ? 0.14 : 0.035,
+            depthWrite: false,
+          });
+          const cellMesh = new THREE.Mesh(sphereGeo, sphereMat);
+          cellMesh.position.copy(centerWorld);
+          traversalGroup.add(cellMesh);
+
+          const wireGeo = new THREE.EdgesGeometry(sphereGeo, 24);
+          const wireMat = new THREE.LineBasicMaterial({
+            color: isProbed ? 0xfbbf24 : 0x475569,
+            transparent: true,
+            opacity: isProbed ? 0.45 : 0.12,
+          });
+          const wire = new THREE.LineSegments(wireGeo, wireMat);
+          wire.position.copy(centerWorld);
+          traversalGroup.add(wire);
+
+          if (isProbed) {
+            const centroidOrb = new THREE.Mesh(
+              new THREE.OctahedronGeometry(0.14, 0),
+              new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
+            );
+            centroidOrb.position.copy(centerWorld);
+            traversalGroup.add(centroidOrb);
+            addBeam(queryBeaconGroup.position, centerWorld, 0xf59e0b, 0.015, 0.52);
+          }
+        }
+      }
+
+      let prevLayer = activeTrace.max_layer;
+      for (let i = 0; i < activeSteps.length; i++) {
+        const st = activeSteps[i];
+        const stepLayer = isMultiLayer ? Math.min(topology.max_layer, st.layer) : 0;
+        const meta = STEP_KIND_META[st.kind];
+        const isCurrent = i === activeSteps.length - 1;
+
+        if (st.from_node !== null && (isCurrent || st.kind !== 'evaluate')) {
+          const fromLayer = st.kind === 'layer_descend' ? prevLayer : stepLayer;
+          const pFrom = getNodePosition(dataset, topology, scale, st.from_node, fromLayer);
+          const pTo = getNodePosition(dataset, topology, scale, st.to_node, stepLayer);
+          addBeam(pFrom, pTo, meta.hex, isCurrent ? 0.042 : 0.022, isCurrent ? 0.96 : 0.62);
+        }
+        prevLayer = stepLayer;
+      }
+
+      // Luminous rays from Query Star to retrieved top-10 neighbors when trace reaches final steps
+      if (clampedStep >= Math.max(0, activeTrace.steps.length - 4)) {
+        for (const r of activeTrace.results.slice(0, 10)) {
+          const pTo = getNodePosition(dataset, topology, scale, r.id, 0);
+          addBeam(queryBeaconGroup.position, pTo, 0x34d399, 0.009, 0.34);
+        }
+      }
+
+      if (currentTraceStep) {
+        const pulseLayer = isMultiLayer
+          ? Math.min(topology.max_layer, currentTraceStep.layer)
+          : 0;
+        const targetPos = getNodePosition(
+          dataset,
+          topology,
+          scale,
+          currentTraceStep.to_node,
+          pulseLayer
+        );
+        const stepHex = STEP_KIND_META[currentTraceStep.kind].hex;
+        (activePulse.material as THREE.MeshBasicMaterial).color.setHex(stepHex);
+        (pulseRing.material as THREE.MeshBasicMaterial).color.setHex(stepHex);
+
+        objs.pulseTarget.copy(targetPos);
+        if (objs.lastStepForPulse === -1) {
+          snapSpring3D(objs.pulsePosSpring, targetPos.x, targetPos.y, targetPos.z);
+        } else {
+          setSpring3DTarget(objs.pulsePosSpring, targetPos.x, targetPos.y, targetPos.z);
+        }
+        objs.lastStepForPulse = clampedStep;
+        activePulse.visible = true;
+        pulseRing.visible = true;
+      } else {
+        activePulse.visible = false;
+        pulseRing.visible = false;
+      }
     }
 
+    // Update instanced node colors & scales
     if (instancedMesh) {
       const dummy = new THREE.Object3D();
       const color = new THREE.Color();
-      const activeNodeId = currentTraceStep?.to_node ?? -1;
+      const activeTrace = mode === 'filter_lab' && filterResult ? filterResult.trace : trace;
+      const clampedStep = Math.max(0, Math.min(activeTrace.steps.length - 1, currentStep));
+      const currentTraceStep = activeTrace.steps[clampedStep];
+      const isMultiLayer =
+        (algorithm === 'hnsw' || mode === 'filter_lab') && topology.max_layer > 0;
+      const activeNodeId =
+        mode === 'explore' || mode === 'byo' || mode === 'filter_lab'
+          ? currentTraceStep?.to_node ?? -1
+          : -1;
       const activeNodeLayer = currentTraceStep
         ? isMultiLayer
           ? Math.min(topology.max_layer, currentTraceStep.layer)
@@ -835,24 +1167,60 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
         dummy.position.copy(pos);
 
         let scaleNode = ref.layer > 0 ? 1.18 : 0.8;
-        if (ref.nodeId === queryId && ref.layer === 0) {
-          color.setHex(0xffffff);
-          scaleNode = 2.15;
-        } else if (ref.nodeId === activeNodeId && ref.layer === activeNodeLayer) {
-          color.setHex(STEP_KIND_META[currentTraceStep?.kind ?? 'hop'].hex);
-          scaleNode = 2.05;
-        } else if (resultNodes.has(ref.nodeId) && ref.layer === 0) {
-          color.setHex(0x34d399);
-          scaleNode = 1.8;
-        } else if (prunedNodes.has(ref.nodeId)) {
-          color.setHex(0xfb7185);
-          scaleNode = 1.2;
-        } else if (visitedNodes.has(ref.nodeId)) {
-          color.setHex(0x38bdf8);
-          scaleNode = 1.38;
+
+        if (mode === 'filter_lab' && filterResult) {
+          const matchesFilter = (dataset.clusters[ref.nodeId] ?? 0) === filterResult.clusterId;
+          if (queryId !== null && ref.nodeId === queryId && ref.layer === 0) {
+            color.setHex(0xffffff);
+            scaleNode = 2.1;
+          } else if (resultNodes.has(ref.nodeId) && ref.layer === 0) {
+            color.setHex(0x34d399);
+            scaleNode = 1.95;
+          } else if (bridgeNodes.has(ref.nodeId)) {
+            color.setHex(0xf59e0b);
+            scaleNode = 1.65;
+          } else if (matchesFilter) {
+            color.setHex(0x22d3ee);
+            scaleNode = 1.25;
+          } else {
+            color.setHex(0x334155);
+            color.multiplyScalar(0.32);
+            scaleNode = 0.55;
+          }
+        } else if (mode === 'build_lab') {
+          if (buildLabKind === 'hnsw' && hnswBuildStage) {
+            const isRecent = ref.nodeId >= Math.floor(hnswBuildStage.node_count * 0.82);
+            if (isRecent) {
+              color.setHex(0x22d3ee);
+              scaleNode = 1.35;
+            } else {
+              color.setHex(getClusterColorHex(dataset.clusters[ref.nodeId] ?? 0));
+              color.multiplyScalar(0.72);
+            }
+          } else {
+            color.setHex(getClusterColorHex(dataset.clusters[ref.nodeId] ?? 0));
+            color.multiplyScalar(0.75);
+          }
         } else {
-          color.setHex(getClusterColorHex(dataset.clusters[ref.nodeId] ?? 0));
-          color.multiplyScalar(0.62);
+          if (queryId !== null && ref.nodeId === queryId && ref.layer === 0) {
+            color.setHex(0xffffff);
+            scaleNode = 2.15;
+          } else if (ref.nodeId === activeNodeId && ref.layer === activeNodeLayer) {
+            color.setHex(STEP_KIND_META[currentTraceStep?.kind ?? 'hop'].hex);
+            scaleNode = 2.05;
+          } else if (resultNodes.has(ref.nodeId) && ref.layer === 0) {
+            color.setHex(0x34d399);
+            scaleNode = 1.8;
+          } else if (prunedNodes.has(ref.nodeId)) {
+            color.setHex(0xfb7185);
+            scaleNode = 1.2;
+          } else if (visitedNodes.has(ref.nodeId)) {
+            color.setHex(0x22d3ee);
+            scaleNode = 1.38;
+          } else {
+            color.setHex(getClusterColorHex(dataset.clusters[ref.nodeId] ?? 0));
+            color.multiplyScalar(0.62);
+          }
         }
 
         dummy.scale.setScalar(scaleNode);
@@ -864,21 +1232,37 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
       instancedMesh.instanceMatrix.needsUpdate = true;
       if (instancedMesh.instanceColor) instancedMesh.instanceColor.needsUpdate = true;
     }
-  }, [dataset, topology, scale, trace, algorithm, queryId, currentStep]);
+  }, [
+    mode,
+    dataset,
+    topology,
+    scale,
+    trace,
+    algorithm,
+    queryId,
+    queryCoord,
+    currentStep,
+    voronoiCentroids,
+    raceResult,
+    raceStep,
+    filterResult,
+    buildLabKind,
+    hnswBuildStage,
+  ]);
 
   if (!webglSupported) {
     return (
       <div className="relative flex h-full w-full flex-col items-center justify-center bg-[#090B10] p-6 text-center">
         <div className="max-w-lg rounded-xl border border-slate-800 bg-slate-900/70 p-6">
-          <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
+          <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-400">
             <Layers className="h-5 w-5" />
           </div>
           <h3 className="text-base font-semibold text-slate-100">
             WebGL Fallback — Topological Summary
           </h3>
           <p className="mt-1.5 text-sm text-slate-400">
-            Hardware WebGL is unavailable in this browser context. All search traces, hop
-            timelines, Recall@10 telemetry, and benchmark charts remain fully interactive.
+            Hardware WebGL is unavailable in this browser context. All search traces, Race Mode
+            scoreboards, Filter Lab comparisons, and benchmark charts remain fully interactive.
           </p>
           <div className="mt-4 grid grid-cols-2 gap-2 text-left font-mono text-xs text-slate-300">
             <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
@@ -900,14 +1284,14 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
       <div
         ref={containerRef}
         className="h-full w-full select-none"
-        aria-label="3D Hierarchical ANN Graph Canvas — drag to orbit, scroll or pinch to zoom, tap any node to search"
+        aria-label="3D Vector Atlas ANN Graph Canvas — drag to orbit, scroll or pinch to zoom, tap any node to search"
       />
 
       <button
         type="button"
         onClick={() => cameraControlRef.current?.reset()}
         title="Reset 3D camera orbit"
-        className="absolute right-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-lg border border-slate-700/60 bg-[#10141E]/85 px-2.5 py-1.5 font-mono text-[11px] text-slate-300 backdrop-blur-md transition hover:border-sky-400/50 hover:text-sky-300 lg:right-[332px]"
+        className="absolute right-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-lg border border-slate-700/60 bg-[#10141E]/85 px-2.5 py-1.5 font-mono text-[11px] text-slate-300 backdrop-blur-md transition hover:border-cyan-400/50 hover:text-cyan-300 lg:right-[340px]"
       >
         <RotateCcw className="h-3.5 w-3.5" />
         Reset View
@@ -915,9 +1299,9 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
 
       {hoveredInfo && (
         <div
-          className="pointer-events-none absolute z-30 rounded-lg border border-sky-400/40 bg-[#0D111A]/95 px-2.5 py-1.5 shadow-xl backdrop-blur-md"
+          className="pointer-events-none absolute z-30 rounded-lg border border-cyan-400/40 bg-[#0D111A]/95 px-2.5 py-1.5 shadow-xl backdrop-blur-md"
           style={{
-            left: Math.min(hoveredInfo.x + 14, (containerRef.current?.clientWidth ?? 800) - 190),
+            left: Math.min(hoveredInfo.x + 14, (containerRef.current?.clientWidth ?? 800) - 210),
             top: Math.max(12, hoveredInfo.y - 44),
           }}
         >
@@ -925,7 +1309,7 @@ export const HnswExplorerCanvas: React.FC<HnswExplorerCanvasProps> = ({
             <span className="font-mono text-xs font-semibold text-slate-100">
               {hoveredInfo.label}
             </span>
-            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+            <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
               L{hoveredInfo.maxLayer}
             </span>
           </div>

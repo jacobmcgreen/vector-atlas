@@ -26,7 +26,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace
-      - name: Check WASM target
+      - name: Check WASM target (SIMD128)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
         run: cargo check -p ann-wasm --target wasm32-unknown-unknown
 
   web:

@@ -3,11 +3,12 @@ use std::time::Instant;
 
 use ann_core::{
     compute_ground_truth, recall_at_k, AnnIndex, BenchmarkSuite, BruteForceIndex, GraphTopology,
-    Metric, SweepPoint, VectorDataset,
+    Metric, PcaProjection, SweepPoint, VectorDataset, VoronoiCentroid,
 };
-use ann_hnsw::{HnswConfig, HnswIndex};
+use ann_hnsw::{HnswBuildStage, HnswConfig, HnswIndex};
 use ann_ivfpq::{IvfPqConfig, IvfPqIndex};
-use ann_vamana::{VamanaConfig, VamanaIndex};
+use ann_quant::{BinaryQuantConfig, BinaryQuantIndex, Sq8Config, Sq8Index};
+use ann_vamana::{VamanaConfig, VamanaIndex, VamanaPruneDiff};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -15,6 +16,7 @@ struct CliArgs {
     dataset: Option<PathBuf>,
     dataset_3d: Option<PathBuf>,
     meta_3d: Option<PathBuf>,
+    vocab: Option<PathBuf>,
     queries: usize,
     metric: Metric,
     verify: bool,
@@ -27,7 +29,8 @@ impl Default for CliArgs {
             dataset: None,
             dataset_3d: None,
             meta_3d: None,
-            queries: 500,
+            vocab: None,
+            queries: 1000,
             metric: Metric::Cosine,
             verify: false,
             export_dir: None,
@@ -44,6 +47,10 @@ struct Meta3DInput {
     labels: Vec<String>,
     coords3d: Vec<[f32; 3]>,
     clusters: Vec<usize>,
+    #[serde(default)]
+    cluster_names: Vec<String>,
+    #[serde(default)]
+    pca: PcaProjection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,7 +62,12 @@ struct Dataset3DOutput {
     labels: Vec<String>,
     coords3d: Vec<[f32; 3]>,
     clusters: Vec<usize>,
+    cluster_names: Vec<String>,
+    pca: PcaProjection,
     topology: GraphTopology,
+    voronoi: Vec<VoronoiCentroid>,
+    vamana_prune_diff: VamanaPruneDiff,
+    hnsw_build_stages: Vec<HnswBuildStage>,
 }
 
 struct BenchContext<'a> {
@@ -95,6 +107,10 @@ where
                 let p = iter.next().ok_or("--meta-3d requires a path")?;
                 cfg.meta_3d = Some(PathBuf::from(p));
             }
+            "--vocab" => {
+                let p = iter.next().ok_or("--vocab requires a path")?;
+                cfg.vocab = Some(PathBuf::from(p));
+            }
             "--queries" => {
                 let v = iter.next().ok_or("--queries requires an integer")?;
                 cfg.queries = v
@@ -127,10 +143,11 @@ fn print_help() {
            --dataset <vbin>      Path to .vbin dataset (default: synthetic 1000x64)\n  \
            --dataset-3d <vbin>   Path to .vbin 3D explorer dataset\n  \
            --meta-3d <json>      Path to 3D PCA/cluster metadata JSON\n  \
-           --queries <n>         Number of held-out query vectors (default: 500)\n  \
+           --vocab <bin>         Path to VQB1 SQ8 vocabulary binary\n  \
+           --queries <n>         Number of held-out query vectors (default: 1000)\n  \
            --metric <m>          Metric: l2 | cosine | dot (default: cosine)\n  \
            --verify              Run oracle recall & sweep monotonicity assertions\n  \
-           --export-dir <dir>    Export benchmarks.json, dataset-3d.json, and glove100_2500.vbin"
+           --export-dir <dir>    Export benchmarks.json, dataset-3d.json, and data binaries"
     );
 }
 
@@ -285,7 +302,42 @@ fn run_suite(dataset: &VectorDataset, dataset_name: &str, cfg: &CliArgs) -> Benc
     }
     points.extend(hnsw_points);
 
-    // 3. IVF-PQ sweep
+    // 3. Vamana sweep
+    let vamana_cfg = VamanaConfig {
+        r_max_degree: 32,
+        l_build: 64,
+        l_search: 64,
+        alpha: 1.2,
+        seed: 42,
+    };
+    let vamana = VamanaIndex::build(&base, cfg.metric, vamana_cfg);
+    let mut vamana_points = Vec::new();
+    for &l_search in &[16usize, 32, 64, 128, 256] {
+        vamana_points.push(measure_sweep_point(
+            "vamana",
+            "l_search",
+            l_search as f64,
+            vamana.memory_bytes(),
+            vamana.build_time_ms(),
+            &ctx,
+            |q, k| vamana.search_with_l(q, k, l_search),
+            |q, k| vamana.search_with_l_trace(q, k, l_search),
+        ));
+    }
+    if cfg.verify {
+        assert_monotonic(&vamana_points, "vamana");
+        let max_recall = vamana_points
+            .iter()
+            .map(|p| p.recall_at_10)
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_recall >= 0.85,
+            "vamana max Recall@10 too low: {max_recall:.4}"
+        );
+    }
+    points.extend(vamana_points);
+
+    // 4. IVF-PQ sweep
     let nlist = (base.len() / 128).clamp(8, 128);
     let m_subspaces = if base.dim >= 20 { 20 } else { base.dim.max(1) };
     let ivf_cfg = IvfPqConfig {
@@ -327,40 +379,86 @@ fn run_suite(dataset: &VectorDataset, dataset_name: &str, cfg: &CliArgs) -> Benc
     }
     points.extend(ivf_points);
 
-    // 4. Vamana sweep
-    let vamana_cfg = VamanaConfig {
-        r_max_degree: 32,
-        l_build: 64,
-        l_search: 64,
-        alpha: 1.2,
-        seed: 42,
+    // 5. SQ8 (Int8) sweep (store_raw: false for ~4x compressed index memory, external rescore)
+    let sq8_cfg = Sq8Config {
+        oversample_factor: 4,
+        store_raw: false,
     };
-    let vamana = VamanaIndex::build(&base, cfg.metric, vamana_cfg);
-    let mut vamana_points = Vec::new();
-    for &l_search in &[16usize, 32, 64, 128, 256] {
-        vamana_points.push(measure_sweep_point(
-            "vamana",
-            "l_search",
-            l_search as f64,
-            vamana.memory_bytes(),
-            vamana.build_time_ms(),
+    let sq8 = Sq8Index::build(&base, cfg.metric, sq8_cfg);
+    let mut sq8_points = Vec::new();
+    for &oversample in &[1usize, 2, 4, 8] {
+        let rescore_k = ctx.k * oversample;
+        sq8_points.push(measure_sweep_point(
+            "sq8",
+            "rescore_k",
+            rescore_k as f64,
+            sq8.compressed_memory_bytes(),
+            sq8.build_time_ms(),
             &ctx,
-            |q, k| vamana.search_with_l(q, k, l_search),
-            |q, k| vamana.search_with_l_trace(q, k, l_search),
+            |q, k| sq8.search_with_oversample(q, k, oversample, Some(base.data.as_slice())),
+            |q, k| sq8.search_with_rescore_trace(q, k, k * oversample, Some(base.data.as_slice())),
         ));
     }
     if cfg.verify {
-        assert_monotonic(&vamana_points, "vamana");
-        let max_recall = vamana_points
+        assert_monotonic(&sq8_points, "sq8");
+        let max_recall = sq8_points
             .iter()
             .map(|p| p.recall_at_10)
             .fold(0.0f64, f64::max);
         assert!(
-            max_recall >= 0.85,
-            "vamana max Recall@10 too low: {max_recall:.4}"
+            max_recall >= 0.90,
+            "sq8 max Recall@10 too low: {max_recall:.4}"
         );
+        if base.len() >= 1000 {
+            assert!(
+                sq8.compressed_memory_bytes() * 3 < bf.memory_bytes(),
+                "sq8 compressed memory ({}) should be >=3x smaller than brute_force ({})",
+                sq8.compressed_memory_bytes(),
+                bf.memory_bytes()
+            );
+        }
     }
-    points.extend(vamana_points);
+    points.extend(sq8_points);
+
+    // 6. Binary 1-bit Quantization sweep (store_raw: false for ~25x compressed memory)
+    let bq_cfg = BinaryQuantConfig {
+        rescore_k: 64,
+        store_raw: false,
+    };
+    let bq = BinaryQuantIndex::build(&base, cfg.metric, bq_cfg);
+    let mut bq_points = Vec::new();
+    for &rescore_k in &[0usize, 20, 64, 128, 256] {
+        bq_points.push(measure_sweep_point(
+            "binary_quant",
+            "rescore_k",
+            rescore_k as f64,
+            bq.compressed_memory_bytes(),
+            bq.build_time_ms(),
+            &ctx,
+            |q, k| bq.search_with_rescore(q, k, rescore_k, Some(base.data.as_slice())),
+            |q, k| bq.search_with_rescore_trace(q, k, rescore_k, Some(base.data.as_slice())),
+        ));
+    }
+    if cfg.verify {
+        assert_monotonic(&bq_points, "binary_quant");
+        let max_recall = bq_points
+            .iter()
+            .map(|p| p.recall_at_10)
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_recall >= 0.70,
+            "binary_quant max Recall@10 too low: {max_recall:.4}"
+        );
+        if base.len() >= 1000 {
+            assert!(
+                bq.compressed_memory_bytes() * 16 < bf.memory_bytes(),
+                "binary_quant compressed memory ({}) should be >=16x smaller than brute_force ({})",
+                bq.compressed_memory_bytes(),
+                bf.memory_bytes()
+            );
+        }
+    }
+    points.extend(bq_points);
 
     let hardware = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     BenchmarkSuite {
@@ -370,9 +468,52 @@ fn run_suite(dataset: &VectorDataset, dataset_name: &str, cfg: &CliArgs) -> Benc
         dim: base.dim,
         metric: format!("{:?}", cfg.metric),
         hardware,
-        generated_at: "2026-12-12T00:00:00Z".to_string(),
+        generated_at: "2026-12-13T00:00:00Z".to_string(),
         points,
     }
+}
+
+fn build_voronoi_centroids(
+    ivf: &IvfPqIndex,
+    pca: &PcaProjection,
+    coords3d: &[[f32; 3]],
+) -> Vec<VoronoiCentroid> {
+    let (flat_centroids, nlist, dim) = ivf.coarse_centroids();
+    let mut out = Vec::with_capacity(nlist);
+
+    for list_id in 0..nlist {
+        let centroid = &flat_centroids[list_id * dim..(list_id + 1) * dim];
+        let coord3d = pca.project_normalized(centroid);
+        let members = ivf.list_members(list_id);
+
+        let mut dists: Vec<f32> = members
+            .iter()
+            .filter_map(|&id| coords3d.get(id as usize))
+            .map(|p| {
+                let dx = p[0] - coord3d[0];
+                let dy = p[1] - coord3d[1];
+                let dz = p[2] - coord3d[2];
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            })
+            .collect();
+
+        let radius = if dists.is_empty() {
+            0.75
+        } else {
+            dists.sort_by(f32::total_cmp);
+            let idx80 = ((dists.len() as f32) * 0.80).floor() as usize;
+            dists[idx80.min(dists.len() - 1)].clamp(0.35, 4.5)
+        };
+
+        out.push(VoronoiCentroid {
+            id: list_id as u32,
+            coord3d,
+            radius,
+            member_count: members.len() as u32,
+        });
+    }
+
+    out
 }
 
 fn export_outputs(
@@ -380,6 +521,7 @@ fn export_outputs(
     suite: &BenchmarkSuite,
     dataset_3d_path: Option<&Path>,
     meta_3d_path: Option<&Path>,
+    vocab_path: Option<&Path>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(export_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
 
@@ -394,7 +536,7 @@ fn export_outputs(
         let ds_3d = VectorDataset::load_vbin(ds3d_src)
             .map_err(|e| format!("load {} failed: {e}", ds3d_src.display()))?;
 
-        let hnsw_3d = HnswIndex::build(
+        let (hnsw_3d, hnsw_build_stages) = HnswIndex::build_with_snapshots(
             &ds_3d,
             Metric::Cosine,
             HnswConfig {
@@ -404,8 +546,36 @@ fn export_outputs(
                 ef_search: 48,
                 seed: 42,
             },
+            6,
         );
         let topology = hnsw_3d.export_topology();
+
+        let (_, vamana_prune_diff) = VamanaIndex::build_with_prune_diff(
+            &ds_3d,
+            Metric::Cosine,
+            VamanaConfig {
+                r_max_degree: 24,
+                l_build: 48,
+                l_search: 48,
+                alpha: 1.2,
+                seed: 42,
+            },
+            2500,
+        );
+
+        let ivf_3d = IvfPqIndex::build(
+            &ds_3d,
+            Metric::Cosine,
+            IvfPqConfig {
+                nlist: 24,
+                m_subspaces: ds_3d.dim.clamp(1, 20),
+                nbits: 8,
+                nprobe: 4,
+                kmeans_iters: 15,
+                rerank_top: 0,
+                seed: 42,
+            },
+        );
 
         let meta_path = meta_3d_path.ok_or("--meta-3d is required when --dataset-3d is given")?;
         let raw = std::fs::read_to_string(meta_path)
@@ -421,6 +591,8 @@ fn export_outputs(
             ));
         }
 
+        let voronoi = build_voronoi_centroids(&ivf_3d, &meta.pca, &meta.coords3d);
+
         let out = Dataset3DOutput {
             name: meta.name,
             dim: meta.dim,
@@ -429,20 +601,28 @@ fn export_outputs(
             labels: meta.labels,
             coords3d: meta.coords3d,
             clusters: meta.clusters,
+            cluster_names: meta.cluster_names,
+            pca: meta.pca,
             topology,
+            voronoi,
+            vamana_prune_diff,
+            hnsw_build_stages,
         };
         let ds_path = export_dir.join("dataset-3d.json");
         let ds_json = serde_json::to_string(&out)
             .map_err(|e| format!("serialize dataset-3d.json failed: {e}"))?;
-        std::fs::write(&ds_path, ds_json)
+        std::fs::write(&ds_path, &ds_json)
             .map_err(|e| format!("write {} failed: {e}", ds_path.display()))?;
-        println!("Exported {}", ds_path.display());
-
-        let vbin_dest = export_dir.join(
-            ds3d_src
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("glove100_2500.vbin")),
+        println!(
+            "Exported {} ({:.1} KiB)",
+            ds_path.display(),
+            ds_json.len() as f64 / 1024.0
         );
+
+        let vbin_name = ds3d_src
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("glove100_3000.vbin"));
+        let vbin_dest = export_dir.join(vbin_name);
         std::fs::copy(ds3d_src, &vbin_dest).map_err(|e| {
             format!(
                 "copy {} -> {} failed: {e}",
@@ -451,6 +631,37 @@ fn export_outputs(
             )
         })?;
         println!("Copied {}", vbin_dest.display());
+
+        // Remove obsolete v1 2500 file if replaced by 3000.
+        if vbin_name != "glove100_2500.vbin" {
+            let legacy_vbin = export_dir.join("glove100_2500.vbin");
+            if legacy_vbin.exists() {
+                let _ = std::fs::remove_file(&legacy_vbin);
+                println!("Removed legacy {}", legacy_vbin.display());
+            }
+        }
+    }
+
+    let resolved_vocab = vocab_path.map(PathBuf::from).or_else(|| {
+        dataset_3d_path
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join("glove100_vocab_sq8.bin"))
+            .filter(|p| p.exists())
+    });
+    if let Some(vocab_src) = resolved_vocab {
+        let vocab_dest = export_dir.join(
+            vocab_src
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("glove100_vocab_sq8.bin")),
+        );
+        std::fs::copy(&vocab_src, &vocab_dest).map_err(|e| {
+            format!(
+                "copy {} -> {} failed: {e}",
+                vocab_src.display(),
+                vocab_dest.display()
+            )
+        })?;
+        println!("Copied {}", vocab_dest.display());
     }
 
     Ok(())
@@ -510,6 +721,7 @@ fn main() {
             &suite,
             cfg.dataset_3d.as_deref(),
             cfg.meta_3d.as_deref(),
+            cfg.vocab.as_deref(),
         ) {
             eprintln!("Export failed: {err}");
             std::process::exit(1);
@@ -537,7 +749,7 @@ mod tests {
 
         let ds = VectorDataset::generate_clustered(300, 32, 8, 42);
         let suite = run_suite(&ds, "test-300x32", &cfg);
-        assert!(suite.points.len() >= 10);
+        assert!(suite.points.len() >= 18);
         assert!((suite.points[0].recall_at_10 - 1.0).abs() < 1e-9);
     }
 }

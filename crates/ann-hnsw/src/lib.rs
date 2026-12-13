@@ -11,6 +11,16 @@ use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
 const MAX_LAYER_CAP: u8 = 16;
+const MAX_STAGE_L0_EDGES: usize = 4000;
+
+/// Incremental construction snapshot of an [`HnswIndex`] at a build checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HnswBuildStage {
+    pub node_count: usize,
+    pub max_layer: u8,
+    pub edges_l0: Vec<[u32; 2]>,
+    pub edges_upper: Vec<Vec<[u32; 2]>>,
+}
 
 /// Configuration parameters for building and querying an [`HnswIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +175,29 @@ impl BitSet {
     }
 }
 
+struct UpperDescentState {
+    curr_obj: u32,
+    curr_dist: f32,
+    best_distance: f32,
+    distance_evals: u32,
+    unique_visited_count: u32,
+    step_idx: u32,
+}
+
+fn downsample_edges(edges: Vec<[u32; 2]>, max_edges: usize) -> Vec<[u32; 2]> {
+    if max_edges == 0 {
+        return Vec::new();
+    }
+    if edges.len() <= max_edges {
+        return edges;
+    }
+    let len = edges.len() as u64;
+    let cap = max_edges as u64;
+    (0..max_edges)
+        .map(|i| edges[((i as u64 * len) / cap) as usize])
+        .collect()
+}
+
 /// Hierarchical Navigable Small World (Malkov & Yashunin, 2018) approximate nearest-neighbor index.
 #[derive(Debug, Clone)]
 pub struct HnswIndex {
@@ -186,10 +219,36 @@ impl HnswIndex {
         Self::build_from_raw(dataset.data.clone(), dataset.dim, metric, config)
     }
 
+    /// Builds an HNSW index while capturing `num_stages` incremental construction snapshots.
+    pub fn build_with_snapshots(
+        dataset: &VectorDataset,
+        metric: Metric,
+        config: HnswConfig,
+        num_stages: usize,
+    ) -> (Self, Vec<HnswBuildStage>) {
+        Self::build_from_raw_with_snapshots(
+            dataset.data.clone(),
+            dataset.dim,
+            metric,
+            config,
+            num_stages,
+        )
+    }
+
     /// Builds an HNSW index directly from owned row-major `data`.
     ///
     /// Panics if `dim == 0` or `data.len()` is not divisible by `dim`.
     pub fn build_from_raw(data: Vec<f32>, dim: usize, metric: Metric, config: HnswConfig) -> Self {
+        Self::build_from_raw_with_snapshots(data, dim, metric, config, 0).0
+    }
+
+    fn build_from_raw_with_snapshots(
+        data: Vec<f32>,
+        dim: usize,
+        metric: Metric,
+        config: HnswConfig,
+        num_stages: usize,
+    ) -> (Self, Vec<HnswBuildStage>) {
         assert!(dim > 0, "dim must be positive");
         assert_eq!(data.len() % dim, 0, "data length must be divisible by dim");
 
@@ -209,6 +268,17 @@ impl HnswIndex {
             neighbors.push(vec![Vec::new(); lvl as usize + 1]);
         }
 
+        let stages_target = if n == 0 || num_stages == 0 {
+            0
+        } else {
+            num_stages.min(n)
+        };
+        let checkpoints: Vec<usize> = (1..=stages_target)
+            .map(|s| ((s as u64 * n as u64) / stages_target as u64) as usize)
+            .collect();
+        let mut next_cp = 0usize;
+        let mut stages = Vec::with_capacity(stages_target);
+
         let mut index = Self {
             data,
             dim,
@@ -226,13 +296,49 @@ impl HnswIndex {
             index.entry_node = Some(0);
             index.max_layer = index.node_levels[0];
 
+            if next_cp < checkpoints.len() && checkpoints[next_cp] == 1 {
+                stages.push(index.capture_stage(1));
+                next_cp += 1;
+            }
+
             for id in 1..n {
                 index.insert_node(id, m, m_max0, ef_construction, &mut visited);
+                let node_count = id + 1;
+                if next_cp < checkpoints.len() && checkpoints[next_cp] == node_count {
+                    stages.push(index.capture_stage(node_count));
+                    next_cp += 1;
+                }
             }
         }
 
         index.build_time_ms = timer.elapsed_us() / 1000.0;
-        index
+        (index, stages)
+    }
+
+    fn capture_stage(&self, node_count: usize) -> HnswBuildStage {
+        let mut all_l0 = Vec::new();
+        let mut edges_upper = vec![Vec::new(); self.max_layer as usize];
+        for (u, node_layers) in self.neighbors[..node_count].iter().enumerate() {
+            let u32_id = u as u32;
+            if let Some(l0) = node_layers.first() {
+                for &v in l0 {
+                    all_l0.push([u32_id, v]);
+                }
+            }
+            for (layer_idx, adj) in node_layers.iter().enumerate().skip(1) {
+                if layer_idx - 1 < edges_upper.len() {
+                    for &v in adj {
+                        edges_upper[layer_idx - 1].push([u32_id, v]);
+                    }
+                }
+            }
+        }
+        HnswBuildStage {
+            node_count,
+            max_layer: self.max_layer,
+            edges_l0: downsample_edges(all_l0, MAX_STAGE_L0_EDGES),
+            edges_upper,
+        }
     }
 
     /// Returns the configuration used to build this index.
@@ -288,6 +394,381 @@ impl HnswIndex {
             results,
             trace.expect("trace must be recorded when TRACE=true"),
         )
+    }
+
+    /// Naive post-filtered HNSW search: runs standard unfiltered HNSW returning top `ef.max(k)`
+    /// candidates, then filters to `allowed[id]` and truncates to `k`.
+    pub fn search_filtered_post_trace(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        allowed: &[bool],
+    ) -> (Vec<SearchResult>, SearchTrace) {
+        assert_eq!(query.len(), self.dim, "query dimension mismatch");
+        assert_eq!(allowed.len(), self.len(), "allowed mask length mismatch");
+        let timer = Timer::now();
+        let n = self.len();
+
+        let Some(entry_node) = self.entry_node else {
+            return (
+                Vec::new(),
+                SearchTrace {
+                    algorithm: "hnsw_post_filter".to_string(),
+                    param_label: format!("ef={ef} (post-filter)"),
+                    distance_evals: 0,
+                    elapsed_us: timer.elapsed_us(),
+                    max_layer: 0,
+                    entry_node: 0,
+                    steps: Vec::new(),
+                    results: Vec::new(),
+                },
+            );
+        };
+
+        if n == 0 || k == 0 {
+            return (
+                Vec::new(),
+                SearchTrace {
+                    algorithm: "hnsw_post_filter".to_string(),
+                    param_label: format!("ef={ef} (post-filter)"),
+                    distance_evals: 0,
+                    elapsed_us: timer.elapsed_us(),
+                    max_layer: self.max_layer,
+                    entry_node,
+                    steps: Vec::new(),
+                    results: Vec::new(),
+                },
+            );
+        }
+
+        let candidate_k = ef.max(k);
+        let (candidates, trace_opt) = self.search_internal::<true>(query, candidate_k, ef);
+        let mut trace = trace_opt.expect("trace must be recorded when TRACE=true");
+        trace.steps.retain(|s| s.kind != TraceStepKind::Result);
+
+        let mut step_idx = trace.steps.len() as u32;
+        let last_best = trace
+            .steps
+            .last()
+            .map_or(f32::INFINITY, |s| s.best_distance);
+        let last_visited = trace.steps.last().map_or(0, |s| s.visited_count);
+
+        let mut results = Vec::with_capacity(k);
+        for cand in &candidates {
+            if allowed[cand.id as usize] {
+                if results.len() < k {
+                    results.push(*cand);
+                }
+            } else {
+                trace.steps.push(TraceStep {
+                    step: step_idx,
+                    kind: TraceStepKind::Prune,
+                    layer: 0,
+                    from_node: None,
+                    to_node: cand.id,
+                    distance: cand.distance,
+                    best_distance: last_best,
+                    visited_count: last_visited,
+                });
+                step_idx += 1;
+            }
+        }
+
+        for res in &results {
+            trace.steps.push(TraceStep {
+                step: step_idx,
+                kind: TraceStepKind::Result,
+                layer: 0,
+                from_node: None,
+                to_node: res.id,
+                distance: res.distance,
+                best_distance: last_best,
+                visited_count: last_visited,
+            });
+            step_idx += 1;
+        }
+
+        trace.algorithm = "hnsw_post_filter".to_string();
+        trace.param_label = format!("ef={ef} (post-filter)");
+        trace.results = results.clone();
+        (results, trace)
+    }
+
+    /// ACORN-style predicate-aware HNSW traversal: traverses through disallowed bridge nodes
+    /// using adaptive 2-hop neighbor expansion and an expanded budget while admitting only
+    /// `allowed[id] == true` nodes into the result heap.
+    pub fn search_filtered_inline_trace(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        allowed: &[bool],
+    ) -> (Vec<SearchResult>, SearchTrace) {
+        assert_eq!(query.len(), self.dim, "query dimension mismatch");
+        assert_eq!(allowed.len(), self.len(), "allowed mask length mismatch");
+        let timer = Timer::now();
+        let n = self.len();
+
+        let Some(entry_node) = self.entry_node else {
+            return (
+                Vec::new(),
+                SearchTrace {
+                    algorithm: "hnsw_filtered_inline".to_string(),
+                    param_label: format!("ef={ef} (acorn-inline)"),
+                    distance_evals: 0,
+                    elapsed_us: timer.elapsed_us(),
+                    max_layer: 0,
+                    entry_node: 0,
+                    steps: Vec::new(),
+                    results: Vec::new(),
+                },
+            );
+        };
+
+        let num_allowed = allowed.iter().filter(|&&ok| ok).count();
+        if n == 0 || k == 0 || num_allowed == 0 {
+            return (
+                Vec::new(),
+                SearchTrace {
+                    algorithm: "hnsw_filtered_inline".to_string(),
+                    param_label: format!("ef={ef} (acorn-inline)"),
+                    distance_evals: 0,
+                    elapsed_us: timer.elapsed_us(),
+                    max_layer: self.max_layer,
+                    entry_node,
+                    steps: Vec::new(),
+                    results: Vec::new(),
+                },
+            );
+        }
+
+        let mut layer_visited = BitSet::new(n);
+        let mut unique_visited = Some(BitSet::new(n));
+        let mut steps = Vec::new();
+        let mut descent = self.descend_upper_layers::<true>(
+            query,
+            entry_node,
+            &mut layer_visited,
+            unique_visited.as_mut(),
+            &mut steps,
+        );
+
+        let selectivity = (num_allowed as f64) / (n as f64);
+        let base_ef = ef.max(k);
+        let ef_matching = base_ef.min(num_allowed);
+        let expansion_factor = (1.0 / selectivity.max(0.04)).clamp(1.0, 16.0);
+        let max_pop_budget = ((base_ef as f64) * expansion_factor * 1.5).ceil() as usize;
+        let min_required = k.min(num_allowed);
+
+        // Layer 0: ACORN-style predicate-aware beam search.
+        layer_visited.clear();
+        layer_visited.visit(descent.curr_obj as usize);
+
+        let mut candidates = BinaryHeap::new();
+        let mut results_heap = BinaryHeap::new();
+        candidates.push(MinCandidate {
+            distance: descent.curr_dist,
+            id: descent.curr_obj,
+            parent: None,
+        });
+
+        let mut best_matching: Option<f32> = None;
+        if allowed[descent.curr_obj as usize] {
+            results_heap.push(MaxCandidate {
+                distance: descent.curr_dist,
+                id: descent.curr_obj,
+            });
+            best_matching = Some(descent.curr_dist);
+        }
+
+        let mut popped_l0 = 0usize;
+        while let Some(c) = candidates.pop() {
+            let f_dist = results_heap.peek().map_or(f32::INFINITY, |x| x.distance);
+            if results_heap.len() >= min_required
+                && ((results_heap.len() >= ef_matching && c.distance > f_dist)
+                    || popped_l0 >= max_pop_budget)
+            {
+                break;
+            }
+            popped_l0 += 1;
+
+            let trace_best = best_matching.unwrap_or(descent.best_distance);
+            if !allowed[c.id as usize] {
+                steps.push(TraceStep {
+                    step: descent.step_idx,
+                    kind: TraceStepKind::Prune,
+                    layer: 0,
+                    from_node: c.parent,
+                    to_node: c.id,
+                    distance: c.distance,
+                    best_distance: trace_best,
+                    visited_count: descent.unique_visited_count,
+                });
+                descent.step_idx += 1;
+            } else if c.parent.is_some() {
+                steps.push(TraceStep {
+                    step: descent.step_idx,
+                    kind: TraceStepKind::Hop,
+                    layer: 0,
+                    from_node: c.parent,
+                    to_node: c.id,
+                    distance: c.distance,
+                    best_distance: trace_best,
+                    visited_count: descent.unique_visited_count,
+                });
+                descent.step_idx += 1;
+            }
+
+            let nbrs1 = &self.neighbors[c.id as usize][0];
+            let allowed_1hop = nbrs1.iter().filter(|&&nb| allowed[nb as usize]).count();
+            let expand_two_hop = allowed_1hop * 3 < nbrs1.len().max(1);
+
+            for &nb1 in nbrs1 {
+                if !layer_visited.visit(nb1 as usize) {
+                    continue;
+                }
+                let d = distance(self.metric, query, self.vector(nb1 as usize));
+                descent.distance_evals += 1;
+                if d < descent.best_distance {
+                    descent.best_distance = d;
+                }
+                if allowed[nb1 as usize] && best_matching.is_none_or(|bm| d < bm) {
+                    best_matching = Some(d);
+                }
+                if let Some(uv) = unique_visited.as_mut() {
+                    if uv.visit(nb1 as usize) {
+                        descent.unique_visited_count += 1;
+                    }
+                }
+
+                steps.push(TraceStep {
+                    step: descent.step_idx,
+                    kind: TraceStepKind::Evaluate,
+                    layer: 0,
+                    from_node: Some(c.id),
+                    to_node: nb1,
+                    distance: d,
+                    best_distance: best_matching.unwrap_or(descent.best_distance),
+                    visited_count: descent.unique_visited_count,
+                });
+                descent.step_idx += 1;
+
+                let worst_dist = results_heap.peek().map_or(f32::INFINITY, |x| x.distance);
+                if results_heap.len() < ef_matching || d < worst_dist {
+                    candidates.push(MinCandidate {
+                        distance: d,
+                        id: nb1,
+                        parent: Some(c.id),
+                    });
+                    if allowed[nb1 as usize] {
+                        results_heap.push(MaxCandidate {
+                            distance: d,
+                            id: nb1,
+                        });
+                        if results_heap.len() > ef_matching {
+                            results_heap.pop();
+                        }
+                    }
+                }
+            }
+
+            if expand_two_hop {
+                for &nb1 in nbrs1 {
+                    for &nb2 in &self.neighbors[nb1 as usize][0] {
+                        if !allowed[nb2 as usize] {
+                            continue;
+                        }
+                        if !layer_visited.visit(nb2 as usize) {
+                            continue;
+                        }
+                        let d2 = distance(self.metric, query, self.vector(nb2 as usize));
+                        descent.distance_evals += 1;
+                        if d2 < descent.best_distance {
+                            descent.best_distance = d2;
+                        }
+                        if best_matching.is_none_or(|bm| d2 < bm) {
+                            best_matching = Some(d2);
+                        }
+                        if let Some(uv) = unique_visited.as_mut() {
+                            if uv.visit(nb2 as usize) {
+                                descent.unique_visited_count += 1;
+                            }
+                        }
+
+                        steps.push(TraceStep {
+                            step: descent.step_idx,
+                            kind: TraceStepKind::Evaluate,
+                            layer: 0,
+                            from_node: Some(nb1),
+                            to_node: nb2,
+                            distance: d2,
+                            best_distance: best_matching.unwrap_or(descent.best_distance),
+                            visited_count: descent.unique_visited_count,
+                        });
+                        descent.step_idx += 1;
+
+                        let worst_dist = results_heap.peek().map_or(f32::INFINITY, |x| x.distance);
+                        if results_heap.len() < ef_matching || d2 < worst_dist {
+                            candidates.push(MinCandidate {
+                                distance: d2,
+                                id: nb2,
+                                parent: Some(nb1),
+                            });
+                            results_heap.push(MaxCandidate {
+                                distance: d2,
+                                id: nb2,
+                            });
+                            if results_heap.len() > ef_matching {
+                                results_heap.pop();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut results: Vec<SearchResult> = results_heap
+            .into_iter()
+            .map(|e| SearchResult {
+                id: e.id,
+                distance: e.distance,
+            })
+            .collect();
+        results.sort_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        results.truncate(k);
+
+        let final_best = best_matching.unwrap_or(descent.best_distance);
+        for res in &results {
+            steps.push(TraceStep {
+                step: descent.step_idx,
+                kind: TraceStepKind::Result,
+                layer: 0,
+                from_node: None,
+                to_node: res.id,
+                distance: res.distance,
+                best_distance: final_best,
+                visited_count: descent.unique_visited_count,
+            });
+            descent.step_idx += 1;
+        }
+
+        let trace = SearchTrace {
+            algorithm: "hnsw_filtered_inline".to_string(),
+            param_label: format!("ef={ef} (acorn-inline)"),
+            distance_evals: descent.distance_evals,
+            elapsed_us: timer.elapsed_us(),
+            max_layer: self.max_layer,
+            entry_node,
+            steps,
+            results: results.clone(),
+        };
+
+        (results, trace)
     }
 
     /// Exports the multi-layer HNSW graph topology for visualization and inspection.
@@ -539,57 +1020,23 @@ impl HnswIndex {
         selected.into_iter().map(|(_, id)| id).collect()
     }
 
-    fn search_internal<const TRACE: bool>(
+    fn descend_upper_layers<const TRACE: bool>(
         &self,
         query: &[f32],
-        k: usize,
-        ef: usize,
-    ) -> (Vec<SearchResult>, Option<SearchTrace>) {
-        assert_eq!(query.len(), self.dim, "query dimension mismatch");
-        let timer = Timer::now();
-        let n = self.len();
-
-        let Some(entry_node) = self.entry_node else {
-            let trace = TRACE.then(|| SearchTrace {
-                algorithm: "hnsw".to_string(),
-                param_label: format!("ef={ef}"),
-                distance_evals: 0,
-                elapsed_us: timer.elapsed_us(),
-                max_layer: 0,
-                entry_node: 0,
-                steps: Vec::new(),
-                results: Vec::new(),
-            });
-            return (Vec::new(), trace);
-        };
-
-        if n == 0 || k == 0 {
-            let trace = TRACE.then(|| SearchTrace {
-                algorithm: "hnsw".to_string(),
-                param_label: format!("ef={ef}"),
-                distance_evals: 0,
-                elapsed_us: timer.elapsed_us(),
-                max_layer: self.max_layer,
-                entry_node,
-                steps: Vec::new(),
-                results: Vec::new(),
-            });
-            return (Vec::new(), trace);
-        }
-
-        let ef_eff = ef.max(k);
-        let mut layer_visited = BitSet::new(n);
-        let mut unique_visited = if TRACE { Some(BitSet::new(n)) } else { None };
+        entry_node: u32,
+        layer_visited: &mut BitSet,
+        mut unique_visited: Option<&mut BitSet>,
+        steps: &mut Vec<TraceStep>,
+    ) -> UpperDescentState {
         let mut unique_visited_count = 0u32;
         let mut distance_evals = 0u32;
-        let mut steps = Vec::new();
         let mut step_idx = 0u32;
 
         let mut curr_obj = entry_node;
         let mut curr_dist = distance(self.metric, query, self.vector(curr_obj as usize));
         let mut best_distance = curr_dist;
         distance_evals += 1;
-        if let Some(uv) = unique_visited.as_mut() {
+        if let Some(uv) = unique_visited.as_deref_mut() {
             if uv.visit(curr_obj as usize) {
                 unique_visited_count += 1;
             }
@@ -625,7 +1072,7 @@ impl HnswIndex {
                     if d < best_distance {
                         best_distance = d;
                     }
-                    if let Some(uv) = unique_visited.as_mut() {
+                    if let Some(uv) = unique_visited.as_deref_mut() {
                         if uv.visit(nb as usize) {
                             unique_visited_count += 1;
                         }
@@ -684,6 +1131,73 @@ impl HnswIndex {
                 step_idx += 1;
             }
         }
+
+        UpperDescentState {
+            curr_obj,
+            curr_dist,
+            best_distance,
+            distance_evals,
+            unique_visited_count,
+            step_idx,
+        }
+    }
+
+    fn search_internal<const TRACE: bool>(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+    ) -> (Vec<SearchResult>, Option<SearchTrace>) {
+        assert_eq!(query.len(), self.dim, "query dimension mismatch");
+        let timer = Timer::now();
+        let n = self.len();
+
+        let Some(entry_node) = self.entry_node else {
+            let trace = TRACE.then(|| SearchTrace {
+                algorithm: "hnsw".to_string(),
+                param_label: format!("ef={ef}"),
+                distance_evals: 0,
+                elapsed_us: timer.elapsed_us(),
+                max_layer: 0,
+                entry_node: 0,
+                steps: Vec::new(),
+                results: Vec::new(),
+            });
+            return (Vec::new(), trace);
+        };
+
+        if n == 0 || k == 0 {
+            let trace = TRACE.then(|| SearchTrace {
+                algorithm: "hnsw".to_string(),
+                param_label: format!("ef={ef}"),
+                distance_evals: 0,
+                elapsed_us: timer.elapsed_us(),
+                max_layer: self.max_layer,
+                entry_node,
+                steps: Vec::new(),
+                results: Vec::new(),
+            });
+            return (Vec::new(), trace);
+        }
+
+        let ef_eff = ef.max(k);
+        let mut layer_visited = BitSet::new(n);
+        let mut unique_visited = if TRACE { Some(BitSet::new(n)) } else { None };
+        let mut steps = Vec::new();
+        let UpperDescentState {
+            curr_obj,
+            curr_dist,
+            mut best_distance,
+            mut distance_evals,
+            mut unique_visited_count,
+            mut step_idx,
+        } = self.descend_upper_layers::<TRACE>(
+            query,
+            entry_node,
+            &mut layer_visited,
+            unique_visited.as_mut(),
+            &mut steps,
+        );
 
         // Layer 0: beam search with width ef_eff.
         layer_visited.clear();
@@ -1109,5 +1623,150 @@ mod tests {
         let (traced_res, trace) = idx.search_with_trace(q, 5);
         assert_eq!(res, traced_res);
         assert_eq!(trace.param_label, format!("ef={}", idx.config().ef_search));
+    }
+
+    #[test]
+    fn filtered_search_inline_beats_post_filter_at_low_selectivity() {
+        let ds = VectorDataset::generate_clustered(1200, 64, 16, 42);
+        let allowed: Vec<bool> = (0..ds.len()).map(|id| id % 12 == 0).collect();
+        let idx = HnswIndex::build(&ds, Metric::L2, HnswConfig::default());
+
+        // Filtered brute-force ground truth over allowed vectors only.
+        let mut rng = ChaCha8Rng::seed_from_u64(909);
+        let queries: Vec<Vec<f32>> = (0..40)
+            .map(|qi| {
+                let a = ds.get((qi * 23) % ds.len());
+                let b = ds.get((qi * 41 + 5) % ds.len());
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(&va, &vb)| 0.7 * va + 0.3 * vb + rng.gen_range(-0.25f32..0.25f32))
+                    .collect()
+            })
+            .collect();
+
+        let ef = 32;
+        let k = 10;
+        let mut post_recall_sum = 0.0;
+        let mut inline_recall_sum = 0.0;
+        let mut post_evals_sum = 0u64;
+        let mut inline_evals_sum = 0u64;
+        let mut saw_prune = false;
+        let mut saw_hop = false;
+
+        for q in &queries {
+            let mut truth_pairs: Vec<(f32, u32)> = (0..ds.len())
+                .filter(|&id| allowed[id])
+                .map(|id| (distance(Metric::L2, q, ds.get(id)), id as u32))
+                .collect();
+            truth_pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let truth_ids: Vec<u32> = truth_pairs.into_iter().take(k).map(|(_, id)| id).collect();
+
+            let (post_res, post_trace) = idx.search_filtered_post_trace(q, k, ef, &allowed);
+            let (inline_res, inline_trace) = idx.search_filtered_inline_trace(q, k, ef, &allowed);
+
+            assert!(post_res.iter().all(|r| allowed[r.id as usize]));
+            assert!(inline_res.iter().all(|r| allowed[r.id as usize]));
+            assert_eq!(inline_res.len(), k);
+            assert_eq!(inline_trace.results, inline_res);
+            assert_eq!(post_trace.results, post_res);
+
+            post_evals_sum += post_trace.distance_evals as u64;
+            inline_evals_sum += inline_trace.distance_evals as u64;
+
+            if inline_trace
+                .steps
+                .iter()
+                .any(|s| s.kind == TraceStepKind::Prune)
+            {
+                saw_prune = true;
+            }
+            if inline_trace
+                .steps
+                .iter()
+                .any(|s| s.kind == TraceStepKind::Hop)
+            {
+                saw_hop = true;
+            }
+            let result_steps = inline_trace
+                .steps
+                .iter()
+                .filter(|s| s.kind == TraceStepKind::Result)
+                .count();
+            assert_eq!(result_steps, inline_res.len());
+
+            post_recall_sum += recall_at_k(&post_res, &truth_ids, k);
+            inline_recall_sum += recall_at_k(&inline_res, &truth_ids, k);
+        }
+
+        let post_recall = post_recall_sum / queries.len() as f64;
+        let inline_recall = inline_recall_sum / queries.len() as f64;
+        let avg_post_evals = post_evals_sum as f64 / queries.len() as f64;
+        let avg_inline_evals = inline_evals_sum as f64 / queries.len() as f64;
+        println!(
+            "Filtered Recall@10 (sel=8.3%, ef={ef}): post={post_recall:.4} (avg_evals={avg_post_evals:.1}), inline={inline_recall:.4} (avg_evals={avg_inline_evals:.1})"
+        );
+
+        assert!(
+            saw_prune,
+            "inline filtered trace should emit Prune steps for bridge nodes"
+        );
+        assert!(
+            saw_hop,
+            "inline filtered trace should emit Hop steps for matching nodes"
+        );
+        assert!(
+            inline_recall >= 0.90,
+            "inline filtered Recall@10 was {inline_recall:.4} (< 0.90)"
+        );
+        assert!(
+            inline_recall > post_recall + 0.30,
+            "inline ({inline_recall:.4}) should significantly beat post-filter ({post_recall:.4})"
+        );
+
+        // Edge case: all disallowed returns empty results cleanly.
+        let none_allowed = vec![false; ds.len()];
+        let (empty_post, _) = idx.search_filtered_post_trace(&queries[0], k, ef, &none_allowed);
+        let (empty_inline, empty_trace) =
+            idx.search_filtered_inline_trace(&queries[0], k, ef, &none_allowed);
+        assert!(empty_post.is_empty());
+        assert!(empty_inline.is_empty());
+        assert!(empty_trace.results.is_empty());
+    }
+
+    #[test]
+    fn build_with_snapshots_captures_monotonic_stages() {
+        let ds = VectorDataset::generate_clustered(300, 32, 8, 77);
+        let cfg = HnswConfig::default();
+        let baseline = HnswIndex::build(&ds, Metric::L2, cfg);
+        let (idx, stages) = HnswIndex::build_with_snapshots(&ds, Metric::L2, cfg, 6);
+
+        assert_eq!(idx.export_topology(), baseline.export_topology());
+        assert_eq!(stages.len(), 6);
+        assert_eq!(stages.last().unwrap().node_count, 300);
+
+        for w in stages.windows(2) {
+            assert!(
+                w[1].node_count > w[0].node_count,
+                "stage node_count must grow monotonically: {} -> {}",
+                w[0].node_count,
+                w[1].node_count
+            );
+            assert!(w[1].max_layer >= w[0].max_layer);
+        }
+
+        for stage in &stages {
+            assert!(stage.edges_l0.len() <= MAX_STAGE_L0_EDGES);
+            assert_eq!(stage.edges_upper.len(), stage.max_layer as usize);
+            for &[u, v] in &stage.edges_l0 {
+                assert!((u as usize) < stage.node_count);
+                assert!((v as usize) < stage.node_count);
+            }
+            for layer_edges in &stage.edges_upper {
+                for &[u, v] in layer_edges {
+                    assert!((u as usize) < stage.node_count);
+                    assert!((v as usize) < stage.node_count);
+                }
+            }
+        }
     }
 }
