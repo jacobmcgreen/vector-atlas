@@ -235,11 +235,10 @@ export class AnnEngineAdapter {
     let vocabBytes: Uint8Array | null = null;
 
     if (typeof fetch === 'function') {
-      const [dsRes, bmRes, vbin3kRes, vbin2500Res, vocabRes] = await Promise.allSettled([
+      const [dsRes, bmRes, vbin3kRes, vocabRes] = await Promise.allSettled([
         fetch('/data/dataset-3d.json'),
         fetch('/data/benchmarks.json'),
         fetch('/data/glove100_3000.vbin'),
-        fetch('/data/glove100_2500.vbin'),
         fetch('/data/glove100_vocab_sq8.bin'),
       ]);
 
@@ -270,19 +269,35 @@ export class AnnEngineAdapter {
         }
       }
 
-      for (const vRes of [vbin3kRes, vbin2500Res]) {
-        if (vRes.status === 'fulfilled' && vRes.value.ok) {
-          try {
-            const ct = vRes.value.headers.get('content-type') ?? '';
-            if (ct.includes('text/html')) continue;
-            const buf = await vRes.value.arrayBuffer();
+      if (vbin3kRes.status === 'fulfilled' && vbin3kRes.value.ok) {
+        try {
+          const ct = vbin3kRes.value.headers.get('content-type') ?? '';
+          if (!ct.includes('text/html')) {
+            const buf = await vbin3kRes.value.arrayBuffer();
             if (buf.byteLength > 8) {
               vbinBytes = new Uint8Array(buf);
-              break;
             }
-          } catch {
-            // Try next candidate
           }
+        } catch {
+          vbinBytes = null;
+        }
+      }
+
+      // Sequential fallback only if /data/glove100_3000.vbin was unavailable/invalid
+      if (!vbinBytes) {
+        try {
+          const fallbackRes = await fetch('/data/glove100_2500.vbin');
+          if (fallbackRes.ok) {
+            const ct = fallbackRes.headers.get('content-type') ?? '';
+            if (!ct.includes('text/html')) {
+              const buf = await fallbackRes.arrayBuffer();
+              if (buf.byteLength > 8) {
+                vbinBytes = new Uint8Array(buf);
+              }
+            }
+          }
+        } catch {
+          vbinBytes = null;
         }
       }
 
