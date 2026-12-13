@@ -213,8 +213,8 @@ impl VectorDataset {
         reader.read_exact(&mut raw_floats)?;
 
         let mut data = Vec::with_capacity(total_floats);
-        for chunk in raw_floats.chunks_exact(4) {
-            data.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in raw_floats.as_chunks::<4>().0 {
+            data.push(f32::from_le_bytes(*chunk));
         }
 
         let label_count = read_u32(reader)? as usize;

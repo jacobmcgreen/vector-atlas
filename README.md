@@ -1,5 +1,8 @@
 # Vector Atlas
 
+**Live Demo:** https://web-virid-psi-51.vercel.app  
+**Repository:** https://github.com/jacobmcgreen/vector-atlas
+
 **Vector Atlas** is a from-scratch Rust + WebAssembly Approximate Nearest Neighbor (ANN) search engine and interactive 3D traversal explorer built on real **GloVe-100d** semantic word embeddings.
 
 Every core index—SIMD Brute-Force, **HNSW**, **IVF-PQ**, and **Vamana (DiskANN)**—is implemented in pure Rust with zero external ANN libraries, compiled both to native SIMD (`aarch64` NEON / `x86_64` AVX2+FMA) and to a **181 KiB WebAssembly** module running live in the browser.
