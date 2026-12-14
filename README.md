@@ -3,7 +3,7 @@
 **Live Demo:** https://web-virid-psi-51.vercel.app  
 **Repository:** https://github.com/jacobmcgreen/vector-atlas
 
-**Vector Atlas** is a from-scratch Rust + WebAssembly (`simd128`) Approximate Nearest Neighbor (ANN) & Hybrid Retrieval search engine and interactive 3D laboratory built on real **ArXiv AI/ML papers (1,600 papers across 8 CS domains)** and **50k GloVe-100d** benchmarks.
+**Vector Atlas** is a from-scratch Rust + WebAssembly (`simd128`) Approximate Nearest Neighbor (ANN) & Hybrid Retrieval library paired with a minimal client-side web demo over **1,600 ArXiv AI/ML papers** and **50k GloVe-100d** benchmarks.
 
 Every core index—**SIMD Brute-Force**, **HNSW**, **Vamana (DiskANN)**, **IVF-PQ**, **SQ8 (Int8)**, **Binary 1-Bit Quantization**, and **BM25 + Reciprocal Rank Fusion (`ann-hybrid`)**—is implemented in pure Rust with zero external ANN or search-engine libraries, compiled both to native SIMD (`aarch64` NEON / `x86_64` AVX2+FMA) and to a **~405 KiB WASM SIMD128** module running live in the browser alongside a **12,000-word Int8 (`VQB1`) semantic vocabulary**.
 
@@ -23,7 +23,7 @@ vector-atlas/
 ├── scripts/
 │   ├── fetch_arxiv.py   # Stdlib-only ArXiv Atom API pipeline: 1,600 papers (8 CS categories), SIF 100D embeddings, 3D PCA
 │   └── prepare_glove.py # Stdlib-only GloVe-100d pipeline: 50k .vbin, 3k PCA + named clusters, 12k VQB1 SQ8 vocab
-└── web/                # React 19 + TypeScript + Tailwind + Three.js 3D Hybrid Retrieval & ANN Laboratory
+└── web/                # Minimal React 19 + TypeScript + Tailwind ArXiv Search & Benchmarks UI (Rust WASM)
 ```
 
 ## Implemented ANN Algorithms
@@ -57,13 +57,12 @@ Evaluated via `ann-bench --release` on **49,000 base vectors** + **1,000 held-ou
 | **Binary 1-Bit** | `rescore_k = 128` | 0.7386 | 8,274.3 | 49,128.0 | **0.75 MiB** | 19.2 ms |
 | **Binary 1-Bit** | `rescore_k = 256` | 0.8238 | 6,285.1 | 49,256.0 | **0.75 MiB** | 19.2 ms |
 
-## Vector Atlas v3 — 5-Act Interactive Experience
+## Web Interface
 
-1. **Act I · WebGL Liquid Cursor Reveal Hero**: Editorial obsidian landing (`"Search inside the machine."`) backed by an interactive 192×192 WebGL ping-pong FBO fluid reveal shader with automatic fallback and `prefers-reduced-motion` static reveal toggle.
-2. **Act II · Scroll-Scrubbed 3D Benchmark Flythrough**: Damped-spring 3D perspective stage (`rotateX <= 14°`) walking through *Highway Maps Over Brute Force*, *Compress Memory 25×*, and *Why Enterprise Filters Break AI* with live 50k benchmark figures.
-3. **Act III · Live ArXiv AI/ML Hybrid Search & 3D X-Ray Lab**: Searches **1,600 real ArXiv papers** across 8 balanced CS categories (`cs.AI`, `cs.LG`, `cs.CL`, `cs.CV`, `cs.RO`, `cs.DB`, `cs.CR`, `cs.DC`) inside the browser via **Rust WASM SIMD128** (`405 KiB` bundle). Combines **BM25 (`k1=1.5, b=0.75`, 2× title boost)** + **Dense ANN (`VocabSq8` 12k word embeddings)** via **Reciprocal Rank Fusion (`1/(60+r)`)** with query-grounded abstract snippet highlighting, 3D traversal inspection, **Engine Race**, **Permission Filters** (Naive Post-Filter vs. Inline ACORN), **Graph Build X-Ray** (Vamana `RobustPrune` diff & 6-stage HNSW), and **BYO Vectors**.
-4. **Act IV · Enterprise Cloud Cost & SLA Simulator**: Interactive capacity & TCO planner (`100K`–`1B` vectors, `384d`–`3072d`, target QPS, recall SLA, filter selectivity) comparing AWS `r7g.2xlarge` / `i4i.2xlarge` cluster sizing across all 6 engines with Pareto trade-off visualization and copyable **Rust SDK** + **Kubernetes StatefulSet YAML** export.
-5. **Act V · 3D Cylinder Blueprint Carousel**: Spring-damped 6-card 3D cylinder of production retrieval blueprints (*Legal RAG*, *Multimodal Catalog*, *Codebase Search*, *Medical Triage*, *Fraud Telemetry*, *Agent Memory*) that load directly into both the Enterprise Simulator and Live Lab.
+The web frontend (`web/`) provides a clean two-tab interface backed directly by `ann-wasm`:
+
+1. **Search:** Client-side hybrid retrieval (`Hybrid RRF` / `Vector` / `BM25`) over **1,600 ArXiv papers** across 8 CS categories (`cs.AI`, `cs.LG`, `cs.CL`, `cs.CV`, `cs.RO`, `cs.DB`, `cs.CR`, `cs.DC`) with selectable ANN index (`HNSW`, `Vamana`, `IVF-PQ`, `SQ8`, `Binary 1-Bit`, `Brute-Force`), inline ACORN vs. post-filter comparison when filtering by domain, and grounded abstract snippet highlighting.
+2. **Benchmarks:** Interactive Recall@10 vs. log-QPS Pareto chart and memory/build comparison table over the native 50k GloVe-100d evaluation suite.
 
 ## Reproducing Locally
 

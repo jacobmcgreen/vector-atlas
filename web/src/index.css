@@ -1,44 +1,24 @@
 @import "tailwindcss";
 
 @theme {
-  --font-serif: "Instrument Serif", Georgia, "Times New Roman", serif;
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 :root {
   color-scheme: dark;
-  --va-bg: #07090E;
-  --va-surface: rgba(12, 16, 24, 0.88);
-  --va-surface-elevated: rgba(16, 21, 32, 0.94);
-  --va-border: rgba(148, 163, 184, 0.14);
-  --va-border-strong: rgba(148, 163, 184, 0.24);
 }
 
-html {
-  background-color: #07090E;
-  scroll-behavior: smooth;
-}
-
+html,
 body {
-  background-color: #07090E;
+  background-color: #09090b;
   font-family: var(--font-sans);
 }
 
-.font-display {
-  font-family: var(--font-serif);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
-  }
-}
-
-/* Effect #8: Clip-path reveal — hairline to full viewport in ~0.75s, once per session */
+/* Single once-per-session reveal, disabled automatically under reduced motion */
 @keyframes va-clip-reveal {
   0% {
-    clip-path: inset(49.6% 0% 49.6% 0%);
+    clip-path: inset(49.5% 0% 49.5% 0%);
   }
   100% {
     clip-path: inset(0% 0% 0% 0%);
@@ -46,7 +26,7 @@ body {
 }
 
 .va-hero-reveal {
-  animation: va-clip-reveal 0.75s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: va-clip-reveal 0.65s cubic-bezier(0.22, 1, 0.36, 1) forwards;
   will-change: clip-path;
 }
 
@@ -55,66 +35,4 @@ body {
     animation: none !important;
     clip-path: none !important;
   }
-}
-
-/* Crisp custom range inputs */
-input[type="range"].va-range {
-  -webkit-appearance: none;
-  appearance: none;
-  background: transparent;
-  cursor: pointer;
-}
-
-input[type="range"].va-range::-webkit-slider-runnable-track {
-  height: 4px;
-  border-radius: 9999px;
-  background: rgba(148, 163, 184, 0.2);
-}
-
-input[type="range"].va-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 9999px;
-  background: #22d3ee;
-  border: 2px solid #07090e;
-  margin-top: -5px;
-  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.45);
-  transition: transform 0.12s ease;
-}
-
-input[type="range"].va-range::-webkit-slider-thumb:hover {
-  transform: scale(1.15);
-}
-
-input[type="range"].va-range::-moz-range-track {
-  height: 4px;
-  border-radius: 9999px;
-  background: rgba(148, 163, 184, 0.2);
-}
-
-input[type="range"].va-range::-moz-range-thumb {
-  width: 14px;
-  height: 14px;
-  border-radius: 9999px;
-  background: #22d3ee;
-  border: 2px solid #07090e;
-  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.45);
-}
-
-/* Subtle scrollbar for telemetry and paper lists */
-.va-scroll::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-.va-scroll::-webkit-scrollbar-track {
-  background: transparent;
-}
-.va-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.2);
-  border-radius: 9999px;
-}
-.va-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.36);
 }

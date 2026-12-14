@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { computeParetoFrontier, formatBytes } from './pareto';
-import { createSpring1D, stepSpring1D } from './physics';
 import type { SweepPoint } from '../types/contracts';
 
-describe('pareto & physics utilities', () => {
+describe('pareto utilities', () => {
   it('computes non-dominated Pareto frontier sorted by ascending recall', () => {
     const pts: SweepPoint[] = [
       {
@@ -22,7 +21,7 @@ describe('pareto & physics utilities', () => {
         param_name: 'nprobe',
         param_value: 2,
         recall_at_10: 0.7,
-        qps: 9000, // dominated by HNSW below
+        qps: 9000,
         avg_latency_ms: 0.11,
         avg_distance_evals: 300,
         memory_bytes: 400000,
@@ -54,15 +53,6 @@ describe('pareto & physics utilities', () => {
 
     const frontier = computeParetoFrontier(pts);
     expect(frontier.map((p) => p.recall_at_10)).toEqual([0.6, 0.88, 0.98]);
-  });
-
-  it('converges damped spring physics cleanly toward target', () => {
-    const spring = createSpring1D(0);
-    spring.target = 10;
-    for (let i = 0; i < 180; i++) {
-      stepSpring1D(spring, 1 / 60, 180, 22);
-    }
-    expect(Math.abs(spring.value - 10)).toBeLessThan(0.01);
   });
 
   it('formats byte sizes cleanly', () => {
