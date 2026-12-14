@@ -1,14 +1,17 @@
 use ann_core::{
-    distance, recall_at_k, AnnIndex, BruteForceIndex, GraphTopology, IndexStats, Metric,
-    PcaProjection, SearchResult, SearchTrace, TraceStep, TraceStepKind, VectorDataset, VocabError,
-    VocabSq8, VoronoiCentroid,
+    distance, l2_norm_simd, recall_at_k, AnnIndex, BruteForceIndex, GraphTopology, IndexStats,
+    Metric, PcaProjection, SearchResult, SearchTrace, TraceStep, TraceStepKind, VectorDataset,
+    VocabError, VocabSq8, VoronoiCentroid,
 };
 use ann_hnsw::{HnswConfig, HnswIndex};
-use ann_hybrid::{extract_grounded_snippet, rrf_fuse, Bm25Hit, Bm25Index, DocText};
+use ann_hybrid::{
+    extract_grounded_snippet, rrf_fuse, tokenize_terms, Bm25Hit, Bm25Index, Bm25TermBreakdown,
+    DocText,
+};
 use ann_ivfpq::{IvfPqConfig, IvfPqIndex};
 use ann_quant::{BinaryQuantConfig, BinaryQuantIndex, Sq8Config, Sq8Index};
 use ann_vamana::{VamanaConfig, VamanaIndex};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 fn to_js<T: Serialize>(val: &T) -> Result<JsValue, JsValue> {
@@ -102,6 +105,39 @@ struct SemanticMeta {
     expression: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SimilarHitResponse {
+    id: u32,
+    distance: f32,
+    rank: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FindSimilarResponse {
+    source_id: usize,
+    trace: SearchTrace,
+    exact_recall_at_10: f64,
+    hits: Vec<SimilarHitResponse>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SingleAlgoBenchResponse {
+    algorithm: String,
+    param_label: String,
+    recall_at_10: f64,
+    avg_distance_evals: f64,
+    memory_bytes: usize,
+    queries_run: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CustomDocInput {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    abstract_text: String,
+}
+
 /// Browser-side WASM engine wrapping Brute-Force, HNSW, Vamana, IVF-PQ, SQ8,
 /// Binary 1-bit quantization, and `VocabSq8` free-text / vector-arithmetic search.
 #[wasm_bindgen]
@@ -129,74 +165,26 @@ impl VectorAtlasEngine {
             .map_err(|e| JsValue::from_str(&format!("failed to parse vbin dataset: {e}")))?;
         let parsed_metric = parse_metric(metric)?;
         let n = dataset.len();
-
-        let brute_force = BruteForceIndex::build(&dataset, parsed_metric);
-        let hnsw = HnswIndex::build(
-            &dataset,
-            parsed_metric,
-            HnswConfig {
-                m: 12,
-                m_max0: 24,
-                ef_construction: 100,
-                ef_search: 48,
-                seed: 42,
-            },
-        );
-        let vamana = VamanaIndex::build(
-            &dataset,
-            parsed_metric,
-            VamanaConfig {
-                r_max_degree: 24,
-                l_build: 48,
-                l_search: 48,
-                alpha: 1.2,
-                seed: 42,
-            },
-        );
-        let ivf_pq = IvfPqIndex::build(
-            &dataset,
-            parsed_metric,
-            IvfPqConfig {
-                nlist: (n / 125).clamp(4, 24),
-                m_subspaces: dataset.dim.clamp(1, 20),
-                nbits: 8,
-                nprobe: 4,
-                kmeans_iters: 15,
-                rerank_top: 0,
-                seed: 42,
-            },
-        );
-        let sq8 = Sq8Index::build(
-            &dataset,
-            parsed_metric,
-            Sq8Config {
-                oversample_factor: 4,
-                store_raw: false,
-            },
-        );
-        let binary_quant = BinaryQuantIndex::build(
-            &dataset,
-            parsed_metric,
-            BinaryQuantConfig {
-                rescore_k: 64,
-                store_raw: false,
-            },
-        );
-
-        Ok(Self {
+        Ok(Self::build_with_dataset(
             dataset,
-            metric: parsed_metric,
-            brute_force,
-            hnsw,
-            vamana,
-            ivf_pq,
-            sq8,
-            binary_quant,
-            vocab: None,
-            pca: PcaProjection::default(),
-            bm25: None,
-            docs: Vec::new(),
-        })
+            parsed_metric,
+            (n / 125).clamp(4, 24),
+            None,
+            None,
+            Vec::new(),
+        ))
+    }
+
+    /// Constructs a full live engine from custom JSON documents (`[{ title, abstract_text }]`),
+    /// a `VQB1` vocabulary binary, and a metric (`"l2"`, `"cosine"`, `"dot"`).
+    pub fn from_documents(
+        docs_json: &str,
+        vocab_bytes: &[u8],
+        metric: &str,
+    ) -> Result<VectorAtlasEngine, JsValue> {
+        let parsed_metric = parse_metric(metric)?;
+        Self::from_documents_inner(docs_json, vocab_bytes, parsed_metric)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Loads JSON-encoded document texts (`[{ title, abstract_text }]`) and builds the BM25 index.
@@ -562,9 +550,328 @@ impl VectorAtlasEngine {
         ];
         to_js(&stats)
     }
+
+    /// Serializes the currently loaded vector dataset to `.vbin` binary bytes.
+    pub fn export_vbin(&self) -> Vec<u8> {
+        self.dataset.to_vbin_bytes().unwrap_or_default()
+    }
+
+    /// Returns per-term BM25 score contributions for `doc_id` given `query_text`.
+    pub fn explain_bm25(&self, query_text: &str, doc_id: usize) -> Result<JsValue, JsValue> {
+        let breakdown = self
+            .explain_bm25_inner(query_text, doc_id)
+            .map_err(|e| JsValue::from_str(&e))?;
+        to_js(&breakdown)
+    }
+
+    /// Finds the `k` nearest vectors to dataset item `doc_id` (excluding `doc_id` itself)
+    /// using `algorithm` and `param`, returning `{ source_id, trace, exact_recall_at_10, hits }`.
+    pub fn find_similar(
+        &self,
+        doc_id: usize,
+        algorithm: &str,
+        k: usize,
+        param: usize,
+    ) -> Result<JsValue, JsValue> {
+        let res = self.find_similar_inner(doc_id, algorithm, k, param)?;
+        to_js(&res)
+    }
+
+    /// Runs `num_queries` deterministic stride-sampled queries from the loaded dataset through
+    /// `algorithm` with `param`, returning `{ algorithm, param_label, recall_at_10, avg_distance_evals, memory_bytes, queries_run }`.
+    pub fn run_single_algo_bench(
+        &self,
+        algorithm: &str,
+        param: usize,
+        num_queries: usize,
+    ) -> Result<JsValue, JsValue> {
+        let res = self.run_single_algo_bench_inner(algorithm, param, num_queries)?;
+        to_js(&res)
+    }
 }
 
 impl VectorAtlasEngine {
+    fn build_with_dataset(
+        dataset: VectorDataset,
+        metric: Metric,
+        ivf_nlist: usize,
+        vocab: Option<VocabSq8>,
+        bm25: Option<Bm25Index>,
+        docs: Vec<DocText>,
+    ) -> Self {
+        let brute_force = BruteForceIndex::build(&dataset, metric);
+        let hnsw = HnswIndex::build(
+            &dataset,
+            metric,
+            HnswConfig {
+                m: 12,
+                m_max0: 24,
+                ef_construction: 100,
+                ef_search: 48,
+                seed: 42,
+            },
+        );
+        let vamana = VamanaIndex::build(
+            &dataset,
+            metric,
+            VamanaConfig {
+                r_max_degree: 24,
+                l_build: 48,
+                l_search: 48,
+                alpha: 1.2,
+                seed: 42,
+            },
+        );
+        let ivf_pq = IvfPqIndex::build(
+            &dataset,
+            metric,
+            IvfPqConfig {
+                nlist: ivf_nlist.max(1),
+                m_subspaces: dataset.dim.clamp(1, 20),
+                nbits: 8,
+                nprobe: 4.min(ivf_nlist.max(1)),
+                kmeans_iters: 15,
+                rerank_top: 0,
+                seed: 42,
+            },
+        );
+        let sq8 = Sq8Index::build(
+            &dataset,
+            metric,
+            Sq8Config {
+                oversample_factor: 4,
+                store_raw: false,
+            },
+        );
+        let binary_quant = BinaryQuantIndex::build(
+            &dataset,
+            metric,
+            BinaryQuantConfig {
+                rescore_k: 64,
+                store_raw: false,
+            },
+        );
+
+        Self {
+            dataset,
+            metric,
+            brute_force,
+            hnsw,
+            vamana,
+            ivf_pq,
+            sq8,
+            binary_quant,
+            vocab,
+            pca: PcaProjection::default(),
+            bm25,
+            docs,
+        }
+    }
+
+    fn from_documents_inner(
+        docs_json: &str,
+        vocab_bytes: &[u8],
+        metric: Metric,
+    ) -> Result<Self, String> {
+        let inputs: Vec<CustomDocInput> =
+            serde_json::from_str(docs_json).map_err(|e| format!("invalid documents JSON: {e}"))?;
+        let n = inputs.len();
+        if n == 0 || n > 5000 {
+            return Err(format!(
+                "document count {n} out of supported range (expected 1..=5000)"
+            ));
+        }
+
+        let vocab = VocabSq8::from_bytes(vocab_bytes)
+            .map_err(|e| format!("failed to parse VQB1 vocab: {e}"))?;
+        let dim = vocab.dim();
+
+        let mut docs = Vec::with_capacity(n);
+        let mut labels = Vec::with_capacity(n);
+        let mut data = Vec::with_capacity(n * dim);
+
+        for (idx, item) in inputs.into_iter().enumerate() {
+            let label = if item.title.trim().is_empty() {
+                format!("Document {}", idx + 1)
+            } else {
+                item.title.clone()
+            };
+            let doc = DocText {
+                title: item.title,
+                abstract_text: item.abstract_text,
+            };
+            let vec = embed_document(&doc, &vocab, idx);
+            data.extend_from_slice(&vec);
+            labels.push(label);
+            docs.push(doc);
+        }
+
+        let dataset = VectorDataset::new(dim, data, labels)
+            .map_err(|e| format!("failed to construct vector dataset: {e}"))?;
+        let bm25 = Bm25Index::build(&docs);
+        let ivf_nlist = if n < 4 { n } else { (n / 8).clamp(2, 16) };
+
+        Ok(Self::build_with_dataset(
+            dataset,
+            metric,
+            ivf_nlist,
+            Some(vocab),
+            Some(bm25),
+            docs,
+        ))
+    }
+
+    fn explain_bm25_inner(
+        &self,
+        query_text: &str,
+        doc_id: usize,
+    ) -> Result<Vec<Bm25TermBreakdown>, String> {
+        if doc_id >= self.dataset.len() {
+            return Err(format!(
+                "doc_id {doc_id} out of bounds (count={})",
+                self.dataset.len()
+            ));
+        }
+        let bm25 = self
+            .bm25
+            .as_ref()
+            .ok_or_else(|| "documents not loaded: call load_documents(...) first".to_string())?;
+        Ok(bm25.explain(query_text, doc_id))
+    }
+
+    fn find_similar_inner(
+        &self,
+        doc_id: usize,
+        algorithm: &str,
+        k: usize,
+        param: usize,
+    ) -> Result<FindSimilarResponse, JsValue> {
+        let query = self.get_dataset_vec(doc_id)?;
+        let n = self.dataset.len();
+        if k == 0 || n <= 1 {
+            let mut trace = self.search_trace_inner(algorithm, query, 0, param)?;
+            trace.results.clear();
+            return Ok(FindSimilarResponse {
+                source_id: doc_id,
+                trace,
+                exact_recall_at_10: 1.0,
+                hits: Vec::new(),
+            });
+        }
+
+        let self_u32 = doc_id as u32;
+        let fetch_k = (k + 1).min(n);
+        let mut trace = self.search_trace_inner(algorithm, query, fetch_k, param)?;
+        trace.results.retain(|r| r.id != self_u32);
+        trace.results.truncate(k);
+
+        let truth: Vec<u32> = self
+            .brute_force
+            .search(query, fetch_k)
+            .into_iter()
+            .filter(|r| r.id != self_u32)
+            .take(k)
+            .map(|r| r.id)
+            .collect();
+
+        let exact_recall_at_10 = if truth.is_empty() {
+            if trace.results.is_empty() {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            recall_at_k(&trace.results, &truth, k.min(truth.len()))
+        };
+
+        let hits: Vec<SimilarHitResponse> = trace
+            .results
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| SimilarHitResponse {
+                id: r.id,
+                distance: r.distance,
+                rank: idx + 1,
+            })
+            .collect();
+
+        Ok(FindSimilarResponse {
+            source_id: doc_id,
+            trace,
+            exact_recall_at_10,
+            hits,
+        })
+    }
+
+    fn algo_memory_bytes(&self, algorithm: &str) -> Result<(String, usize), JsValue> {
+        match algorithm.to_ascii_lowercase().as_str() {
+            "brute_force" => Ok((
+                "brute_force".to_string(),
+                self.brute_force.stats().memory_bytes,
+            )),
+            "hnsw" => Ok(("hnsw".to_string(), self.hnsw.stats().memory_bytes)),
+            "vamana" => Ok(("vamana".to_string(), self.vamana.stats().memory_bytes)),
+            "ivf_pq" => Ok(("ivf_pq".to_string(), self.ivf_pq.stats().memory_bytes)),
+            "sq8" => Ok(("sq8".to_string(), self.sq8.stats().memory_bytes)),
+            "binary_quant" => Ok((
+                "binary_quant".to_string(),
+                self.binary_quant.stats().memory_bytes,
+            )),
+            other => Err(JsValue::from_str(&format!(
+                "unknown algorithm '{other}': expected brute_force, hnsw, vamana, ivf_pq, sq8, or binary_quant"
+            ))),
+        }
+    }
+
+    fn run_single_algo_bench_inner(
+        &self,
+        algorithm: &str,
+        param: usize,
+        num_queries: usize,
+    ) -> Result<SingleAlgoBenchResponse, JsValue> {
+        let (canon_algo, memory_bytes) = self.algo_memory_bytes(algorithm)?;
+        let n = self.dataset.len();
+        if n == 0 {
+            return Err(JsValue::from_str("cannot benchmark an empty dataset"));
+        }
+
+        let queries_run = num_queries.clamp(1, n);
+        let k = 10usize;
+        let mut param_label = String::new();
+        let mut recall_sum = 0.0f64;
+        let mut evals_sum = 0.0f64;
+
+        for i in 0..queries_run {
+            let qid = (i * n) / queries_run;
+            let query = self.dataset.get(qid);
+            let trace = self.search_trace_inner(&canon_algo, query, k, param)?;
+            if i == 0 {
+                param_label = trace.param_label.clone();
+            }
+            let recall = if canon_algo == "brute_force" {
+                1.0
+            } else {
+                let truth: Vec<u32> = self
+                    .brute_force
+                    .search(query, k)
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+                recall_at_k(&trace.results, &truth, k)
+            };
+            recall_sum += recall;
+            evals_sum += f64::from(trace.distance_evals);
+        }
+
+        Ok(SingleAlgoBenchResponse {
+            algorithm: canon_algo,
+            param_label,
+            recall_at_10: recall_sum / queries_run as f64,
+            avg_distance_evals: evals_sum / queries_run as f64,
+            memory_bytes,
+            queries_run,
+        })
+    }
     fn get_dataset_vec(&self, id: usize) -> Result<&[f32], JsValue> {
         if id >= self.dataset.len() {
             return Err(JsValue::from_str(&format!(
@@ -1216,6 +1523,92 @@ impl VectorAtlasEngine {
     }
 }
 
+fn accumulate_vocab_tokens(
+    text: &str,
+    weight: f32,
+    vocab: &VocabSq8,
+    acc: &mut [f32],
+    scratch: &mut [f32],
+) -> usize {
+    let dim = vocab.dim();
+    let mut matched = 0usize;
+    for tok in tokenize_terms(text) {
+        if let Some(word_id) = vocab.word_index(&tok) {
+            vocab.decode_into(word_id, scratch);
+            let norm = l2_norm_simd(scratch);
+            if norm > f32::EPSILON {
+                let scale = weight / norm;
+                for d in 0..dim {
+                    acc[d] += scratch[d] * scale;
+                }
+                matched += 1;
+            }
+        }
+    }
+    matched
+}
+
+fn embed_document(doc: &DocText, vocab: &VocabSq8, doc_idx: usize) -> Vec<f32> {
+    let dim = vocab.dim();
+    let mut acc = vec![0.0f32; dim];
+    let mut scratch = vec![0.0f32; dim];
+
+    let matched = accumulate_vocab_tokens(&doc.title, 2.0, vocab, &mut acc, &mut scratch)
+        + accumulate_vocab_tokens(&doc.abstract_text, 1.0, vocab, &mut acc, &mut scratch);
+
+    if matched > 0 {
+        let norm = l2_norm_simd(&acc);
+        if norm > f32::EPSILON {
+            let inv = 1.0 / norm;
+            for x in &mut acc {
+                *x *= inv;
+            }
+            return acc;
+        }
+    }
+
+    let combined = format!("{} {}", doc.title, doc.abstract_text);
+    trigram_hash_vector(&combined, dim, doc_idx)
+}
+
+fn trigram_hash_vector(text: &str, dim: usize, doc_idx: usize) -> Vec<f32> {
+    let mut vec = vec![0.0f32; dim];
+    let normalized: String = text
+        .chars()
+        .flat_map(|c| c.to_lowercase())
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    let padded = format!("  {}  ", normalized.trim());
+    let chars: Vec<char> = padded.chars().collect();
+    for win in chars.windows(3) {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &ch in win {
+            h ^= u64::from(ch as u32);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d049bb133111eb);
+        h ^= h >> 31;
+
+        let bucket = (h as usize) % dim;
+        let sign = if (h >> 63) == 0 { 1.0f32 } else { -1.0f32 };
+        vec[bucket] += sign;
+    }
+
+    let norm = l2_norm_simd(&vec);
+    if norm > f32::EPSILON {
+        let inv = 1.0 / norm;
+        for x in &mut vec {
+            *x *= inv;
+        }
+    } else {
+        vec[doc_idx % dim] = 1.0;
+    }
+    vec
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1479,5 +1872,173 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn build_test_vocab(dim: usize) -> VocabSq8 {
+        let words = vec![
+            "attention".to_string(),
+            "gpu".to_string(),
+            "memory".to_string(),
+            "consensus".to_string(),
+            "distributed".to_string(),
+            "neural".to_string(),
+        ];
+        let mut flat = vec![0.0f32; words.len() * dim];
+        for (i, row) in flat.chunks_exact_mut(dim).enumerate() {
+            for (d, val) in row.iter_mut().enumerate() {
+                *val = if (d % words.len()) == i { 1.0 } else { 0.05 };
+            }
+            let norm = l2_norm_simd(row);
+            for x in row.iter_mut() {
+                *x /= norm;
+            }
+        }
+        VocabSq8::from_vectors(dim, words, &flat).expect("test vocab")
+    }
+
+    #[test]
+    fn from_documents_tiny_5doc_corpus_and_oov_trigram_fallback() {
+        let vocab_bytes = build_test_vocab(100).to_bytes();
+        let docs = vec![
+            DocText {
+                title: "FlashAttention GPU Memory".to_string(),
+                abstract_text: "Attention kernels optimize GPU memory bandwidth.".to_string(),
+            },
+            DocText {
+                title: "Neural Attention Scaling".to_string(),
+                abstract_text: "Neural attention models scale with GPU compute.".to_string(),
+            },
+            DocText {
+                title: "Distributed Consensus Protocols".to_string(),
+                abstract_text: "Distributed fault tolerant consensus in clusters.".to_string(),
+            },
+            DocText {
+                title: "Zqxwvy OOV Document One".to_string(),
+                abstract_text: "Klmnpqrst uvxyz completely out of vocabulary text.".to_string(),
+            },
+            DocText {
+                title: "Zqxwvy OOV Document Two".to_string(),
+                abstract_text: "Klmnpqrst uvxyz similar out of vocabulary text.".to_string(),
+            },
+        ];
+        let docs_json = serde_json::to_string(&docs).expect("serialize 5 docs");
+
+        let engine =
+            VectorAtlasEngine::from_documents_inner(&docs_json, &vocab_bytes, Metric::Cosine)
+                .expect("from_documents 5 docs");
+        assert_eq!(engine.count(), 5);
+        assert_eq!(engine.dim(), 100);
+        assert!(engine.has_vocab());
+        assert!(engine.has_documents());
+
+        // Every document vector (including OOV docs 3 and 4) must be unit-normalized and non-zero.
+        for i in 0..5 {
+            let norm = l2_norm_simd(engine.dataset.get(i));
+            assert!((norm - 1.0).abs() < 1e-4, "doc {i} norm={norm}");
+        }
+
+        // Hybrid search works immediately on the custom corpus.
+        let hybrid = engine
+            .search_hybrid_inner("gpu memory attention", "hnsw", 5, 16, "hybrid", None, None)
+            .expect("hybrid on custom docs");
+        assert_eq!(hybrid.hits.len(), 5);
+        assert_eq!(hybrid.hits[0].id, 0);
+
+        // explain_bm25 returns descending per-term breakdown.
+        let breakdown = engine
+            .explain_bm25_inner("gpu memory attention", 0)
+            .expect("explain_bm25");
+        assert_eq!(breakdown.len(), 3);
+        for w in breakdown.windows(2) {
+            assert!(w[0].score >= w[1].score);
+        }
+
+        // export_vbin roundtrips cleanly.
+        let vbin = engine.export_vbin();
+        let decoded = VectorDataset::from_vbin_bytes(&vbin).expect("roundtrip vbin");
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded.dim, 100);
+
+        // find_similar excludes source doc_id and computes exact recall.
+        for alg in [
+            "brute_force",
+            "hnsw",
+            "vamana",
+            "ivf_pq",
+            "sq8",
+            "binary_quant",
+        ] {
+            let sim = engine.find_similar_inner(0, alg, 4, 16).expect(alg);
+            assert_eq!(sim.source_id, 0);
+            assert_eq!(sim.hits.len(), 4, "algo={alg}");
+            assert!(
+                sim.hits.iter().all(|h| h.id != 0),
+                "algo={alg} returned self"
+            );
+            assert_eq!(sim.hits[0].rank, 1);
+            assert!(sim.exact_recall_at_10 >= 0.5, "algo={alg}");
+        }
+
+        // run_single_algo_bench works across all 6 algorithms on tiny corpus.
+        for (alg, param) in [
+            ("brute_force", 1),
+            ("hnsw", 16),
+            ("vamana", 16),
+            ("ivf_pq", 2),
+            ("sq8", 10),
+            ("binary_quant", 10),
+        ] {
+            let bench = engine
+                .run_single_algo_bench_inner(alg, param, 5)
+                .expect(alg);
+            assert_eq!(bench.algorithm, alg);
+            assert_eq!(bench.queries_run, 5);
+            assert!(bench.memory_bytes > 0);
+            assert!(bench.avg_distance_evals > 0.0);
+            assert!(!bench.param_label.is_empty());
+            assert!((0.0..=1.0).contains(&bench.recall_at_10));
+        }
+    }
+
+    #[test]
+    fn from_documents_handles_single_doc_and_validation_errors() {
+        let vocab_bytes = build_test_vocab(100).to_bytes();
+
+        // Empty array rejected cleanly.
+        assert!(
+            VectorAtlasEngine::from_documents_inner("[]", &vocab_bytes, Metric::Cosine).is_err()
+        );
+
+        // > 5000 docs rejected cleanly.
+        let too_many: Vec<DocText> = (0..5001)
+            .map(|i| DocText {
+                title: format!("Doc {i}"),
+                abstract_text: "attention gpu".to_string(),
+            })
+            .collect();
+        let too_many_json = serde_json::to_string(&too_many).expect("serialize");
+        assert!(VectorAtlasEngine::from_documents_inner(
+            &too_many_json,
+            &vocab_bytes,
+            Metric::Cosine
+        )
+        .is_err());
+
+        // Single-doc corpus works safely across all 6 indexes and methods.
+        let single_json = r#"[{"title":"Solo GPU","abstract_text":"Memory bandwidth"}]"#;
+        let single =
+            VectorAtlasEngine::from_documents_inner(single_json, &vocab_bytes, Metric::Cosine)
+                .expect("1-doc corpus");
+        assert_eq!(single.count(), 1);
+        let sim = single
+            .find_similar_inner(0, "hnsw", 5, 16)
+            .expect("find_similar 1 doc");
+        assert!(sim.hits.is_empty());
+        assert!((sim.exact_recall_at_10 - 1.0).abs() < 1e-9);
+        let bench = single
+            .run_single_algo_bench_inner("ivf_pq", 4, 10)
+            .expect("bench 1 doc");
+        assert_eq!(bench.queries_run, 1);
+        assert!((bench.recall_at_10 - 1.0).abs() < 1e-9);
     }
 }

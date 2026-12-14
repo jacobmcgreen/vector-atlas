@@ -1,16 +1,31 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
+import { Play } from 'lucide-react';
 import {
   ALGORITHM_CONFIGS,
   ALGORITHM_ORDER,
   type AlgorithmId,
   type BenchmarkSuite,
+  type EngineMode,
   type SweepPoint,
 } from '../types/contracts';
 import { formatBytes } from '../utils/pareto';
 import { ParetoChart } from './ParetoChart';
 
-interface BenchmarksViewProps {
+export interface LiveWasmBenchRow {
+  algorithm: AlgorithmId;
+  paramLabel: string;
+  recallAt10: number;
+  qps: number;
+  avgLatencyMs: number;
+  avgEvals: number;
+  memoryBytes: number;
+}
+
+export interface BenchmarksViewProps {
   benchmarks: BenchmarkSuite;
+  engineMode: EngineMode;
+  datasetCount: number;
+  onRunLiveBench: () => Promise<LiveWasmBenchRow[]>;
 }
 
 interface EngineSummaryRow {
@@ -25,7 +40,23 @@ interface EngineSummaryRow {
   summary: string;
 }
 
-export const BenchmarksView: React.FC<BenchmarksViewProps> = ({ benchmarks }) => {
+function formatLiveLatency(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '<0.01 ms';
+  if (ms < 1) return `${ms.toFixed(3)} ms`;
+  return `${ms.toFixed(2)} ms`;
+}
+
+export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
+  benchmarks,
+  engineMode,
+  datasetCount,
+  onRunLiveBench,
+}) => {
+  const [liveRows, setLiveRows] = useState<LiveWasmBenchRow[] | null>(null);
+  const [liveDatasetCount, setLiveDatasetCount] = useState<number | null>(null);
+  const [isRunningLive, setIsRunningLive] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+
   const rows = useMemo<EngineSummaryRow[]>(() => {
     const rawPoint = benchmarks.points.find((p) => p.algorithm === 'brute_force');
     const rawMemory = rawPoint?.memory_bytes ?? benchmarks.num_vectors * benchmarks.dim * 4;
@@ -64,6 +95,20 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({ benchmarks }) =>
       };
     });
   }, [benchmarks]);
+
+  const handleRunLive = async () => {
+    setIsRunningLive(true);
+    setLiveError(null);
+    try {
+      const results = await onRunLiveBench();
+      setLiveRows(results);
+      setLiveDatasetCount(datasetCount);
+    } catch (err) {
+      setLiveError(err instanceof Error ? err.message : 'Failed to run live browser benchmark.');
+    } finally {
+      setIsRunningLive(false);
+    }
+  };
 
   return (
     <div className="space-y-8">
@@ -132,6 +177,103 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({ benchmarks }) =>
           </tbody>
         </table>
       </div>
+
+      <section
+        aria-label="Live browser benchmark"
+        className="rounded-lg border border-zinc-800/80 bg-[#111114]"
+      >
+        <div className="flex flex-col justify-between gap-4 p-4 sm:flex-row sm:items-center sm:p-5">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-sm font-medium text-zinc-100">Run Live Browser Benchmark</h2>
+              <span className="rounded border border-zinc-800 bg-zinc-900/70 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {engineMode === 'wasm' ? 'Rust WASM · SIMD128' : 'JS Fallback'} ·{' '}
+                {datasetCount.toLocaleString()} vectors
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-zinc-400">
+              Measures real single-threaded throughput, latency, distance evaluations, and Recall@10
+              on your device across all 6 indexes.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleRunLive()}
+            disabled={isRunningLive}
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md bg-zinc-100 px-3.5 py-2 text-xs font-medium text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <Play className="h-3.5 w-3.5" />
+            <span>{isRunningLive ? 'Running benchmark...' : 'Run Live WASM Benchmark'}</span>
+          </button>
+        </div>
+
+        {liveError && (
+          <div className="border-t border-zinc-800/80 px-4 py-3 text-xs text-rose-300 sm:px-5">
+            {liveError}
+          </div>
+        )}
+
+        {liveRows && liveRows.length > 0 && (
+          <div className="overflow-x-auto border-t border-zinc-800/80">
+            <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-zinc-800/80 font-mono text-[11px] uppercase tracking-wider text-zinc-500">
+                  <th className="px-4 py-2.5 font-medium">Index</th>
+                  <th className="px-4 py-2.5 font-medium">Param</th>
+                  <th className="px-4 py-2.5 font-medium">Recall@10</th>
+                  <th className="px-4 py-2.5 font-medium">QPS</th>
+                  <th className="px-4 py-2.5 font-medium">Avg Latency</th>
+                  <th className="px-4 py-2.5 font-medium">Evals / Query</th>
+                  <th className="px-4 py-2.5 font-medium">RAM</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/60">
+                {liveRows.map((row) => {
+                  const cfg = ALGORITHM_CONFIGS[row.algorithm];
+                  return (
+                    <tr key={row.algorithm} className="text-zinc-300">
+                      <td className="whitespace-nowrap px-4 py-2.5 font-medium text-zinc-100">
+                        <span className="inline-flex items-center gap-2">
+                          <span
+                            className="h-2 w-2 rounded-full"
+                            style={{ backgroundColor: cfg?.color ?? '#38BDF8' }}
+                          />
+                          {cfg?.label ?? row.algorithm}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-zinc-400">
+                        {row.paramLabel}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono tabular-nums">
+                        {(row.recallAt10 * 100).toFixed(1)}%
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-sky-300 tabular-nums">
+                        {Math.round(row.qps).toLocaleString()}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono tabular-nums">
+                        {formatLiveLatency(row.avgLatencyMs)}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-zinc-400 tabular-nums">
+                        {Math.round(row.avgEvals).toLocaleString()}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-zinc-400 tabular-nums">
+                        {formatBytes(row.memoryBytes)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {liveDatasetCount !== null && liveDatasetCount !== datasetCount && (
+              <div className="border-t border-zinc-800/60 px-4 py-2 text-[11px] text-zinc-500">
+                Measured on {liveDatasetCount.toLocaleString()} vectors. Active corpus now has{' '}
+                {datasetCount.toLocaleString()} vectors — re-run to refresh.
+              </div>
+            )}
+          </div>
+        )}
+      </section>
 
       <div className="rounded-lg border border-zinc-800/80 bg-[#111114] p-4 sm:p-5">
         <div className="mb-2 flex items-center justify-between gap-2">

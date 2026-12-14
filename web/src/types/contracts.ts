@@ -88,6 +88,42 @@ export interface HybridSearchResult {
   hits: HybridSearchHit[];
 }
 
+export interface Bm25TermBreakdown {
+  term: string;
+  tf: number;
+  idf: number;
+  score: number;
+}
+
+export interface SimilarPaperHit {
+  id: number;
+  distance: number;
+  rank: number;
+}
+
+export interface SimilarPapersResult {
+  source_id: number;
+  trace: SearchTrace;
+  exact_recall_at_10: number;
+  hits: SimilarPaperHit[];
+}
+
+export interface CorpusDocumentInput {
+  title: string;
+  abstract_text: string;
+  category?: string;
+}
+
+export interface LiveWasmBenchRow {
+  algorithm: AlgorithmId;
+  paramLabel: string;
+  recallAt10: number;
+  qps: number;
+  avgLatencyMs: number;
+  avgEvals: number;
+  memoryBytes: number;
+}
+
 export type Dataset3D = {
   name: string;
   dim: number;

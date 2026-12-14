@@ -5,6 +5,12 @@
  * Binary 1-bit quantization, and `VocabSq8` free-text / vector-arithmetic search.
  */
 export class VectorAtlasEngine {
+    static __wrap(ptr) {
+        const obj = Object.create(VectorAtlasEngine.prototype);
+        obj.__wbg_ptr = ptr;
+        VectorAtlasEngineFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
         this.__wbg_ptr = 0;
@@ -67,6 +73,82 @@ export class VectorAtlasEngine {
             throw takeFromExternrefTable0(ret[1]);
         }
         return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Returns per-term BM25 score contributions for `doc_id` given `query_text`.
+     * @param {string} query_text
+     * @param {number} doc_id
+     * @returns {any}
+     */
+    explain_bm25(query_text, doc_id) {
+        const val2 = +doc_id;
+        const ptr0 = passStringToWasm0(query_text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.vectoratlasengine_explain_bm25(this.__wbg_ptr, ptr0, len0, val2);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Serializes the currently loaded vector dataset to `.vbin` binary bytes.
+     * @returns {Uint8Array}
+     */
+    export_vbin() {
+        const ret = wasm.vectoratlasengine_export_vbin(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * Finds the `k` nearest vectors to dataset item `doc_id` (excluding `doc_id` itself)
+     * using `algorithm` and `param`, returning `{ source_id, trace, exact_recall_at_10, hits }`.
+     * @param {number} doc_id
+     * @param {string} algorithm
+     * @param {number} k
+     * @param {number} param
+     * @returns {any}
+     */
+    find_similar(doc_id, algorithm, k, param) {
+        const val2 = +doc_id;
+        const val3 = +k;
+        const val4 = +param;
+        const ptr0 = passStringToWasm0(algorithm, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.vectoratlasengine_find_similar(this.__wbg_ptr, val2, ptr0, len0, val3, val4);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Constructs a full live engine from custom JSON documents (`[{ title, abstract_text }]`),
+     * a `VQB1` vocabulary binary, and a metric (`"l2"`, `"cosine"`, `"dot"`).
+     * @param {string} docs_json
+     * @param {Uint8Array | number[]} vocab_bytes
+     * @param {string} metric
+     * @returns {VectorAtlasEngine}
+     */
+    static from_documents(docs_json, vocab_bytes, metric) {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+            ptr0 = passStringToWasm0(docs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(vocab_bytes, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(metric, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.vectoratlasengine_from_documents(ptr0, len0, ptr1, len1, ptr2, len2);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return VectorAtlasEngine.__wrap(ret[0]);
     }
     /**
      * Returns serializable graph topology for `"hnsw"`, `"vamana"`, or `"brute_force"`.
@@ -272,6 +354,25 @@ export class VectorAtlasEngine {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0];
+    }
+    /**
+     * Runs `num_queries` deterministic stride-sampled queries from the loaded dataset through
+     * `algorithm` with `param`, returning `{ algorithm, param_label, recall_at_10, avg_distance_evals, memory_bytes, queries_run }`.
+     * @param {string} algorithm
+     * @param {number} param
+     * @param {number} num_queries
+     * @returns {any}
+     */
+    run_single_algo_bench(algorithm, param, num_queries) {
+        const val2 = +param;
+        const val3 = +num_queries;
+        const ptr0 = passStringToWasm0(algorithm, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.vectoratlasengine_run_single_algo_bench(this.__wbg_ptr, ptr0, len0, val2, val3);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
     }
     /**
      * Parses a free-text phrase or vector-arithmetic expression (`"king - man + woman"`)
@@ -631,6 +732,11 @@ const VectorAtlasEngineFinalization = (typeof FinalizationRegistry === 'undefine
 function getArrayF32FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getFloat32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
+}
+
+function getArrayU8FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
 }
 
 let cachedDataViewMemory0 = null;

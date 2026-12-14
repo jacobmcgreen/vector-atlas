@@ -150,6 +150,15 @@ pub struct Bm25Hit {
     pub score: f32,
 }
 
+/// Per-term BM25 score contribution returned by [`Bm25Index::explain`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bm25TermBreakdown {
+    pub term: String,
+    pub tf: u32,
+    pub idf: f32,
+    pub score: f32,
+}
+
 /// Fused hybrid search hit returned by [`rrf_fuse`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RrfHit {
@@ -332,6 +341,57 @@ impl Bm25Index {
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         hits.truncate(k);
         hits
+    }
+
+    /// Computes per-term BM25 contributions for `doc_id` given `query`, sorted descending by score.
+    pub fn explain(&self, query: &str, doc_id: usize) -> Vec<Bm25TermBreakdown> {
+        if self.num_docs == 0 || doc_id >= self.num_docs {
+            return Vec::new();
+        }
+        let query_terms = tokenize_terms(query);
+        if query_terms.is_empty() {
+            return Vec::new();
+        }
+
+        let target_id = doc_id as u32;
+        let dl = self.doc_lengths[doc_id] as f32;
+        let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / self.avg_doc_len));
+        let mut by_term: HashMap<String, Bm25TermBreakdown> = HashMap::new();
+
+        for q_term in query_terms {
+            let Some(entry) = self.terms.get(&q_term) else {
+                continue;
+            };
+            let Ok(pos) = entry
+                .postings
+                .binary_search_by_key(&target_id, |p| p.doc_id)
+            else {
+                continue;
+            };
+            let tf_u32 = entry.postings[pos].tf;
+            let tf = tf_u32 as f32;
+            let term_score = entry.idf * ((tf * (BM25_K1 + 1.0)) / (tf + norm));
+            if term_score <= 0.0 {
+                continue;
+            }
+            by_term
+                .entry(q_term.clone())
+                .and_modify(|existing| existing.score += term_score)
+                .or_insert(Bm25TermBreakdown {
+                    term: q_term,
+                    tf: tf_u32,
+                    idf: entry.idf,
+                    score: term_score,
+                });
+        }
+
+        let mut breakdown: Vec<Bm25TermBreakdown> = by_term.into_values().collect();
+        breakdown.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.term.cmp(&b.term))
+        });
+        breakdown
     }
 }
 
@@ -657,5 +717,41 @@ mod tests {
         let fallback = extract_grounded_snippet(&docs[2].abstract_text, "unrelated xyzzy");
         assert!(fallback.snippet.contains("Modern distributed databases"));
         assert!(fallback.matched_terms.is_empty());
+    }
+
+    #[test]
+    fn bm25_explain_returns_sorted_breakdown_matching_search_score() {
+        let docs = sample_docs();
+        let index = Bm25Index::build(&docs);
+
+        let query = "FlashAttention GPU memory bandwidth";
+        let hits = index.search(query, 4, None);
+        let doc0_hit = hits.iter().find(|h| h.id == 0).expect("doc 0 hit");
+
+        let breakdown = index.explain(query, 0);
+        assert_eq!(breakdown.len(), 4);
+        for w in breakdown.windows(2) {
+            assert!(w[0].score >= w[1].score, "expected descending scores");
+        }
+
+        let sum_score: f32 = breakdown.iter().map(|b| b.score).sum();
+        assert!(
+            (sum_score - doc0_hit.score).abs() < 1e-5,
+            "explain sum {sum_score} != search score {}",
+            doc0_hit.score
+        );
+
+        // Title terms receive 2x tf weight ("flashattention" in title -> tf=2).
+        let fa = breakdown
+            .iter()
+            .find(|b| b.term == "flashattention")
+            .expect("flashattention term");
+        assert_eq!(fa.tf, 2);
+        assert!(fa.idf > 0.0);
+
+        // Edge cases: out-of-bounds doc_id, empty query, no-match query.
+        assert!(index.explain(query, 99).is_empty());
+        assert!(index.explain("   ", 0).is_empty());
+        assert!(index.explain("nonexistent xyzzy", 0).is_empty());
     }
 }

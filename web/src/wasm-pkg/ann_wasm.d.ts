@@ -29,6 +29,24 @@ export class VectorAtlasEngine {
      */
     exact_top_k_id(query_id: number, k: number): any;
     /**
+     * Returns per-term BM25 score contributions for `doc_id` given `query_text`.
+     */
+    explain_bm25(query_text: string, doc_id: number): any;
+    /**
+     * Serializes the currently loaded vector dataset to `.vbin` binary bytes.
+     */
+    export_vbin(): Uint8Array;
+    /**
+     * Finds the `k` nearest vectors to dataset item `doc_id` (excluding `doc_id` itself)
+     * using `algorithm` and `param`, returning `{ source_id, trace, exact_recall_at_10, hits }`.
+     */
+    find_similar(doc_id: number, algorithm: string, k: number, param: number): any;
+    /**
+     * Constructs a full live engine from custom JSON documents (`[{ title, abstract_text }]`),
+     * a `VQB1` vocabulary binary, and a metric (`"l2"`, `"cosine"`, `"dot"`).
+     */
+    static from_documents(docs_json: string, vocab_bytes: Uint8Array | number[], metric: string): VectorAtlasEngine;
+    /**
      * Returns serializable graph topology for `"hnsw"`, `"vamana"`, or `"brute_force"`.
      */
     get_topology(algorithm: string): any;
@@ -80,6 +98,11 @@ export class VectorAtlasEngine {
      * Computes exact Recall@k for `predicted_ids` against brute-force ground truth on `query_id`.
      */
     recall_at_k_for_id(query_id: number, predicted_ids: Uint32Array | number[], k: number): number;
+    /**
+     * Runs `num_queries` deterministic stride-sampled queries from the loaded dataset through
+     * `algorithm` with `param`, returning `{ algorithm, param_label, recall_at_10, avg_distance_evals, memory_bytes, queries_run }`.
+     */
+    run_single_algo_bench(algorithm: string, param: number, num_queries: number): any;
     /**
      * Parses a free-text phrase or vector-arithmetic expression (`"king - man + woman"`)
      * using the loaded `VocabSq8` table, executes `algorithm`, and returns
@@ -145,6 +168,10 @@ export interface InitOutput {
     readonly vectoratlasengine_dim: (a: number) => number;
     readonly vectoratlasengine_exact_top_k: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly vectoratlasengine_exact_top_k_id: (a: number, b: number, c: number) => [number, number, number];
+    readonly vectoratlasengine_explain_bm25: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly vectoratlasengine_export_vbin: (a: number) => [number, number];
+    readonly vectoratlasengine_find_similar: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly vectoratlasengine_from_documents: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly vectoratlasengine_get_topology: (a: number, b: number, c: number) => [number, number, number];
     readonly vectoratlasengine_get_vector: (a: number, b: number) => [number, number, number, number];
     readonly vectoratlasengine_has_documents: (a: number) => number;
@@ -158,6 +185,7 @@ export interface InitOutput {
     readonly vectoratlasengine_race_expression: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
     readonly vectoratlasengine_race_id: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly vectoratlasengine_recall_at_k_for_id: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly vectoratlasengine_run_single_algo_bench: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly vectoratlasengine_search: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly vectoratlasengine_search_expression: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly vectoratlasengine_search_filtered_inline: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];

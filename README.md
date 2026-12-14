@@ -5,7 +5,7 @@
 
 **Vector Atlas** is a from-scratch Rust + WebAssembly (`simd128`) Approximate Nearest Neighbor (ANN) & Hybrid Retrieval library paired with a minimal client-side web demo over **1,600 ArXiv AI/ML papers** and **50k GloVe-100d** benchmarks.
 
-Every core index—**SIMD Brute-Force**, **HNSW**, **Vamana (DiskANN)**, **IVF-PQ**, **SQ8 (Int8)**, **Binary 1-Bit Quantization**, and **BM25 + Reciprocal Rank Fusion (`ann-hybrid`)**—is implemented in pure Rust with zero external ANN or search-engine libraries, compiled both to native SIMD (`aarch64` NEON / `x86_64` AVX2+FMA) and to a **~405 KiB WASM SIMD128** module running live in the browser alongside a **12,000-word Int8 (`VQB1`) semantic vocabulary**.
+Every core index—**SIMD Brute-Force**, **HNSW**, **Vamana (DiskANN)**, **IVF-PQ**, **SQ8 (Int8)**, **Binary 1-Bit Quantization**, and **BM25 + Reciprocal Rank Fusion (`ann-hybrid`)**—is implemented in pure Rust with zero external ANN or search-engine libraries, compiled both to native SIMD (`aarch64` NEON / `x86_64` AVX2+FMA) and to a **~435 KiB WASM SIMD128** module running live in the browser alongside a **12,000-word Int8 (`VQB1`) semantic vocabulary**.
 
 ## Architecture
 
@@ -14,16 +14,16 @@ vector-atlas/
 ├── crates/
 │   ├── ann-core/       # SIMD kernels (NEON, AVX2/FMA, WASM SIMD128, scalar), Metric, VBIN, VQB1 VocabSq8, PcaProjection, eval
 │   ├── ann-hnsw/       # HNSW (Malkov & Yashunin 2018) w/ Algorithm 4 pruning, ACORN-style inline filtering & build snapshots
-│   ├── ann-hybrid/     # From-scratch BM25 inverted index (k1=1.5, b=0.75, 2x title), RRF fusion, grounded snippet highlighter
+│   ├── ann-hybrid/     # From-scratch BM25 inverted index (k1=1.5, b=0.75, 2x title, per-term explain), RRF fusion, grounded snippets
 │   ├── ann-vamana/     # DiskANN / Vamana single-layer directed graph w/ 2-pass RobustPrune (alpha = 1.0 -> 1.2) & prune diff
 │   ├── ann-ivfpq/      # Inverted File + Residual Product Quantization (k-means++, ADC LUTs, Voronoi centroid/list exports)
 │   ├── ann-quant/      # 8-bit Scalar Quantization (Sq8Index) & 1-bit Binary Quantization (BinaryQuantIndex, XOR+popcnt)
 │   ├── ann-bench/      # Native 50k benchmark, oracle verification (--verify), and ArXiv 3D export CLI (--arxiv-vbin, --export-dir)
-│   └── ann-wasm/       # wasm-bindgen SIMD128 VectorAtlasEngine (6 ANN indexes, BM25 + RRF Hybrid Search, VocabSq8, Race, Filtered ANN)
+│   └── ann-wasm/       # wasm-bindgen SIMD128 VectorAtlasEngine (6 ANN indexes, BM25+RRF, live custom corpus, explain_bm25, find_similar, live bench)
 ├── scripts/
 │   ├── fetch_arxiv.py   # Stdlib-only ArXiv Atom API pipeline: 1,600 papers (8 CS categories), SIF 100D embeddings, 3D PCA
 │   └── prepare_glove.py # Stdlib-only GloVe-100d pipeline: 50k .vbin, 3k PCA + named clusters, 12k VQB1 SQ8 vocab
-└── web/                # Minimal React 19 + TypeScript + Tailwind ArXiv Search & Benchmarks UI (Rust WASM)
+└── web/                # React 19 + TypeScript + Tailwind 3-tab Search, My Corpus & Benchmarks workbench (Rust WASM)
 ```
 
 ## Implemented ANN Algorithms
@@ -59,10 +59,11 @@ Evaluated via `ann-bench --release` on **49,000 base vectors** + **1,000 held-ou
 
 ## Web Interface
 
-The web frontend (`web/`) provides a clean two-tab interface backed directly by `ann-wasm`:
+The web frontend (`web/`) provides a clean three-tab research & retrieval workbench backed directly by `ann-wasm`:
 
-1. **Search:** Client-side hybrid retrieval (`Hybrid RRF` / `Vector` / `BM25`) over **1,600 ArXiv papers** across 8 CS categories (`cs.AI`, `cs.LG`, `cs.CL`, `cs.CV`, `cs.RO`, `cs.DB`, `cs.CR`, `cs.DC`) with selectable ANN index (`HNSW`, `Vamana`, `IVF-PQ`, `SQ8`, `Binary 1-Bit`, `Brute-Force`), inline ACORN vs. post-filter comparison when filtering by domain, and grounded abstract snippet highlighting.
-2. **Benchmarks:** Interactive Recall@10 vs. log-QPS Pareto chart and memory/build comparison table over the native 50k GloVe-100d evaluation suite.
+1. **Search:** Client-side hybrid retrieval (`Hybrid RRF` / `Vector` / `BM25`) over **1,600 ArXiv papers** across 8 CS categories (or any custom corpus loaded in **My Corpus**), with selectable ANN index (`HNSW`, `Vamana`, `IVF-PQ`, `SQ8`, `Binary 1-Bit`, `Brute-Force`), live tuning parameter slider, inline ACORN vs. post-filter recall comparison, **Paper Inspector Drawer** (full abstract highlights, BibTeX copy, per-term BM25 score breakdown, and 100D `Find Similar` vector navigation), **Side-by-Side Compare** view with rank deltas, and shareable URL permalinks.
+2. **My Corpus:** Private, 100% client-side Rust WASM indexing for `.md`, `.txt`, `.json`, `.csv`, pasted text, or 1-click sample corpora—embedding documents into 100D vectors via `VocabSq8` (+ deterministic trigram hash fallback), building all 6 ANN indexes + `Bm25Index` locally in-browser (`from_documents`), and exporting standard `.vbin` datasets.
+3. **Benchmarks:** Interactive Recall@10 vs. log-QPS Pareto chart and memory/build comparison table over the native 50k GloVe-100d evaluation suite, plus an in-browser **Live WASM Benchmark** runner measuring real WebAssembly SIMD128 QPS, latency, Recall@10, distance evaluations, and RAM on the user's device.
 
 ## Reproducing Locally
 
