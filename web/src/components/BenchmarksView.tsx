@@ -25,6 +25,7 @@ export interface BenchmarksViewProps {
   benchmarks: BenchmarkSuite;
   engineMode: EngineMode;
   datasetCount: number;
+  autoRunSignal?: number;
   onRunLiveBench: () => Promise<LiveWasmBenchRow[]>;
 }
 
@@ -50,12 +51,14 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
   benchmarks,
   engineMode,
   datasetCount,
+  autoRunSignal = 0,
   onRunLiveBench,
 }) => {
   const [liveRows, setLiveRows] = useState<LiveWasmBenchRow[] | null>(null);
   const [liveDatasetCount, setLiveDatasetCount] = useState<number | null>(null);
   const [isRunningLive, setIsRunningLive] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
+  const lastAutoSignalRef = React.useRef<number>(0);
 
   const rows = useMemo<EngineSummaryRow[]>(() => {
     const rawPoint = benchmarks.points.find((p) => p.algorithm === 'brute_force');
@@ -96,7 +99,7 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
     });
   }, [benchmarks]);
 
-  const handleRunLive = async () => {
+  const handleRunLive = React.useCallback(async () => {
     setIsRunningLive(true);
     setLiveError(null);
     try {
@@ -108,7 +111,14 @@ export const BenchmarksView: React.FC<BenchmarksViewProps> = ({
     } finally {
       setIsRunningLive(false);
     }
-  };
+  }, [onRunLiveBench, datasetCount]);
+
+  React.useEffect(() => {
+    if (autoRunSignal > 0 && autoRunSignal !== lastAutoSignalRef.current) {
+      lastAutoSignalRef.current = autoRunSignal;
+      void handleRunLive();
+    }
+  }, [autoRunSignal, handleRunLive]);
 
   return (
     <div className="space-y-8">

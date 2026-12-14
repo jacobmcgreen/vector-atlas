@@ -21,6 +21,12 @@ export interface ComparePanelProps {
   filterCategory: number | null;
   papers?: ArxivPaper[];
   labels: string[];
+  presetSideA?: CompareSideConfig;
+  presetSideB?: CompareSideConfig;
+  presetParamA?: number;
+  presetParamB?: number;
+  presetVersion?: number;
+  proofTakeaway?: string | null;
   runSearch: (
     queryText: string,
     algorithm: AlgorithmId,
@@ -140,32 +146,54 @@ export const ComparePanel: React.FC<ComparePanelProps> = ({
   filterCategory,
   papers,
   labels,
+  presetSideA,
+  presetSideB,
+  presetParamA,
+  presetParamB,
+  presetVersion,
+  proofTakeaway,
   runSearch,
   onSelectPaper,
 }) => {
-  const [sideA, setSideA] = useState<CompareSideConfig>({
-    retrievalMode: 'hybrid',
-    algorithm: 'hnsw',
-    filterStrategy: 'inline',
-  });
-  const [sideB, setSideB] = useState<CompareSideConfig>({
-    retrievalMode: 'dense',
-    algorithm: 'ivf_pq',
-    filterStrategy: 'inline',
-  });
+  const [sideA, setSideA] = useState<CompareSideConfig>(
+    () =>
+      presetSideA ?? {
+        retrievalMode: 'hybrid',
+        algorithm: 'hnsw',
+        filterStrategy: 'inline',
+      }
+  );
+  const [sideB, setSideB] = useState<CompareSideConfig>(
+    () =>
+      presetSideB ?? {
+        retrievalMode: 'dense',
+        algorithm: 'ivf_pq',
+        filterStrategy: 'inline',
+      }
+  );
+  const [paramOverrideA, setParamOverrideA] = useState<number | undefined>(presetParamA);
+  const [paramOverrideB, setParamOverrideB] = useState<number | undefined>(presetParamB);
+
+  React.useEffect(() => {
+    if (!presetVersion) return;
+    if (presetSideA) setSideA(presetSideA);
+    if (presetSideB) setSideB(presetSideB);
+    setParamOverrideA(presetParamA);
+    setParamOverrideB(presetParamB);
+  }, [presetVersion]);
 
   const resultA = useMemo(
     () =>
       runSearch(
         queryText,
         sideA.algorithm,
-        ALGORITHM_CONFIGS[sideA.algorithm].defaultParam,
+        paramOverrideA ?? ALGORITHM_CONFIGS[sideA.algorithm].defaultParam,
         sideA.retrievalMode,
         filterCategory,
         sideA.filterStrategy,
         10
       ),
-    [queryText, sideA, filterCategory, runSearch]
+    [queryText, sideA, paramOverrideA, filterCategory, runSearch]
   );
 
   const resultB = useMemo(
@@ -173,13 +201,13 @@ export const ComparePanel: React.FC<ComparePanelProps> = ({
       runSearch(
         queryText,
         sideB.algorithm,
-        ALGORITHM_CONFIGS[sideB.algorithm].defaultParam,
+        paramOverrideB ?? ALGORITHM_CONFIGS[sideB.algorithm].defaultParam,
         sideB.retrievalMode,
         filterCategory,
         sideB.filterStrategy,
         10
       ),
-    [queryText, sideB, filterCategory, runSearch]
+    [queryText, sideB, paramOverrideB, filterCategory, runSearch]
   );
 
   const rankMapA = useMemo(() => {
@@ -268,6 +296,12 @@ export const ComparePanel: React.FC<ComparePanelProps> = ({
 
   return (
     <div className="space-y-4">
+      {proofTakeaway && (
+        <div className="rounded-lg border border-sky-400/30 bg-sky-400/5 px-4 py-2.5 text-xs leading-relaxed text-zinc-200">
+          {proofTakeaway}
+        </div>
+      )}
+
       <div className="grid grid-cols-2 gap-2 rounded-lg border border-zinc-800/80 bg-[#111114] px-4 py-3 sm:grid-cols-4">
         <div>
           <div className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">

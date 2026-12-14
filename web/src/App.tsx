@@ -7,6 +7,7 @@ import { PaperInspectorDrawer } from './components/PaperInspectorDrawer';
 import { ComparePanel, type CompareSideConfig } from './components/ComparePanel';
 import { MyCorpusView, type CustomCorpusStats } from './components/MyCorpusView';
 import { BenchmarksView } from './components/BenchmarksView';
+import { EngineeringBrief, type ProofPresetId } from './components/EngineeringBrief';
 import {
   ALGORITHM_CONFIGS,
   ALGORITHM_ORDER,
@@ -173,6 +174,16 @@ export function App() {
     )
   );
   const [inspector, setInspector] = useState<InspectorState | null>(null);
+  const [activeProof, setActiveProof] = useState<ProofPresetId | null>(null);
+  const [autoBenchSignal, setAutoBenchSignal] = useState<number>(0);
+  const [comparePreset, setComparePreset] = useState<{
+    sideA: CompareSideConfig;
+    sideB: CompareSideConfig;
+    paramA?: number;
+    paramB?: number;
+    version: number;
+    takeaway: string;
+  } | null>(null);
 
   const [playReveal] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -324,12 +335,70 @@ export function App() {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const q = queryInput.trim();
-    if (q) setActiveQuery(q);
+    if (q) {
+      setActiveProof(null);
+      setComparePreset(null);
+      setActiveQuery(q);
+    }
   };
 
   const handlePreset = (preset: string) => {
+    setActiveProof(null);
+    setComparePreset(null);
     setQueryInput(preset);
     setActiveQuery(preset);
+  };
+
+  const handleRunProof = async (proofId: ProofPresetId) => {
+    setActiveProof(proofId);
+    setInspector(null);
+
+    if (proofId === 'live_cpu_bench') {
+      setTab('benchmarks');
+      setAutoBenchSignal((n) => n + 1);
+      return;
+    }
+
+    if (corpusStats.isCustom) {
+      await handleResetToArxiv();
+    }
+
+    if (proofId === 'filter_collapse') {
+      const q = 'FlashAttention memory bandwidth';
+      setTab('search');
+      setQueryInput(q);
+      setActiveQuery(q);
+      setFilterCategory(6);
+      setSearchViewMode('compare');
+      setComparePreset((prev) => ({
+        sideA: { retrievalMode: 'dense', algorithm: 'hnsw', filterStrategy: 'post' },
+        sideB: { retrievalMode: 'dense', algorithm: 'hnsw', filterStrategy: 'inline' },
+        paramA: 16,
+        paramB: 16,
+        version: (prev?.version ?? 0) + 1,
+        takeaway:
+          'Proof 01 — Narrow domain filter ("Security & Privacy", ~12.5% of corpus): naive Post-filtering inspects standard neighbors and misses matching papers, while Inline ACORN traversal routes through non-matching bridge nodes to recover 100% Recall@10.',
+      }));
+      return;
+    }
+
+    if (proofId === 'binary_compression') {
+      const q = 'Distributed consensus fault tolerance';
+      setTab('search');
+      setQueryInput(q);
+      setActiveQuery(q);
+      setFilterCategory(null);
+      setSearchViewMode('compare');
+      setComparePreset((prev) => ({
+        sideA: { retrievalMode: 'dense', algorithm: 'hnsw', filterStrategy: 'inline' },
+        sideB: { retrievalMode: 'dense', algorithm: 'binary_quant', filterStrategy: 'inline' },
+        paramA: 48,
+        paramB: 80,
+        version: (prev?.version ?? 0) + 1,
+        takeaway:
+          'Proof 02 — Full 32-bit HNSW graph vs. 1-bit Binary Quantization (16 bytes/vector, 25× less RAM) using popcnt Hamming distance + top-80 exact rescore.',
+      }));
+    }
   };
 
   const handleInspectResultHit = (hit: HybridSearchHit) => {
@@ -493,25 +562,17 @@ export function App() {
       <main className="mx-auto max-w-4xl px-4 py-10 sm:px-6 sm:py-14">
         {tab === 'search' && (
           <div className="space-y-6">
-            <div className="space-y-1.5">
-              <h1 className="text-2xl font-medium tracking-tight text-zinc-100">
-                {corpusStats.isCustom
-                  ? `Local hybrid search over ${dataset.count.toLocaleString()} indexed chunks.`
-                  : `Local hybrid search over ${dataset.count.toLocaleString()} ArXiv papers.`}
-              </h1>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-sm text-zinc-400">
-                  {corpusStats.isCustom ? (
-                    <>
-                      Active custom corpus:{' '}
-                      <span className="text-zinc-200">{corpusStats.name}</span>. Indexed locally in
-                      WebAssembly.
-                    </>
-                  ) : (
-                    'Six ANN indexes and a BM25 ranker written from scratch in Rust, running client-side in WebAssembly.'
-                  )}
-                </p>
-                {corpusStats.isCustom && (
+            {corpusStats.isCustom ? (
+              <div className="space-y-1.5">
+                <h1 className="text-2xl font-medium tracking-tight text-zinc-100">
+                  Local hybrid search over {dataset.count.toLocaleString()} indexed chunks.
+                </h1>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm text-zinc-400">
+                    Active custom corpus:{' '}
+                    <span className="text-zinc-200">{corpusStats.name}</span>. Indexed locally in
+                    WebAssembly.
+                  </p>
                   <button
                     type="button"
                     onClick={() => void handleResetToArxiv()}
@@ -519,9 +580,15 @@ export function App() {
                   >
                     Restore ArXiv
                   </button>
-                )}
+                </div>
               </div>
-            </div>
+            ) : (
+              <EngineeringBrief
+                paperCount={dataset.count}
+                activeProof={activeProof}
+                onRunProof={(id) => void handleRunProof(id)}
+              />
+            )}
 
             <form onSubmit={handleSubmit} className="space-y-2.5">
               <div className="relative">
@@ -678,7 +745,11 @@ export function App() {
                 >
                   <button
                     type="button"
-                    onClick={() => setSearchViewMode('list')}
+                    onClick={() => {
+                      setActiveProof(null);
+                      setComparePreset(null);
+                      setSearchViewMode('list');
+                    }}
                     className={`rounded px-2.5 py-1 transition-colors ${
                       searchViewMode === 'list'
                         ? 'bg-zinc-800 text-zinc-100'
@@ -726,6 +797,12 @@ export function App() {
                 filterCategory={filterCategory}
                 papers={dataset.papers}
                 labels={dataset.labels}
+                presetSideA={comparePreset?.sideA}
+                presetSideB={comparePreset?.sideB}
+                presetParamA={comparePreset?.paramA}
+                presetParamB={comparePreset?.paramB}
+                presetVersion={comparePreset?.version}
+                proofTakeaway={comparePreset?.takeaway ?? null}
                 runSearch={runSearch}
                 onSelectPaper={handleInspectCompareHit}
               />
@@ -748,6 +825,7 @@ export function App() {
             benchmarks={benchmarks}
             engineMode={engineMode}
             datasetCount={dataset.count}
+            autoRunSignal={autoBenchSignal}
             onRunLiveBench={() => engineRef.current!.runLiveBrowserBenchmark()}
           />
         )}
